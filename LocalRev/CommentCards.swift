@@ -149,19 +149,31 @@ private struct FileNameLabel: View {
             .foregroundStyle(.secondary)
             .lineLimit(1)
             .truncationMode(.middle)
-            .opensInXcode(model, path: path, line: side == .new ? line : nil)
-            .help("\(path)\n⌘-click to open in Xcode")
+            .opensInEditor(model, path: path, line: side == .new ? line : nil)
     }
 }
 
 extension View {
-    /// Opens a file of the repository in Xcode on ⌘-click and from a context menu.
-    func opensInXcode(_ model: ReviewModel, path: String, line: Int? = nil) -> some View {
-        contentShape(.rect)
-            .simultaneousGesture(TapGesture().modifiers(.command).onEnded { model.openInXcode(path, line: line) })
+    /// Opens a file of the repository in the user's editor on ⌘-click and from a context menu.
+    func opensInEditor(_ model: ReviewModel, path: String, line: Int? = nil) -> some View {
+        modifier(OpensInEditor(model: model, path: path, line: line))
+    }
+}
+
+private struct OpensInEditor: ViewModifier {
+    @AppStorage(Preferences.editor) private var editor = Editor.automatic
+    var model: ReviewModel
+    var path: String
+    var line: Int?
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(.rect)
+            .simultaneousGesture(TapGesture().modifiers(.command).onEnded { model.openInEditor(path, line: line) })
             .contextMenu {
-                Button("Open in Xcode") { model.openInXcode(path, line: line) }.disabled(!model.isOnDisk(path))
+                Button(Editor.title(for: editor)) { model.openInEditor(path, line: line) }.disabled(!model.isOnDisk(path))
             }
+            .help("\(path)\n⌘-click: \(Editor.title(for: editor))")
     }
 }
 

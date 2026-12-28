@@ -1,8 +1,12 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum Preferences {
     static let theme = "theme"
     static let changeColors = "changeColors"
+    /// The path of an app, or one of the constants in `Editor`.
+    static let editor = "editor"
+    static let editorCommand = "editorCommand"
     static let recents = "recentRepositories"
     /// Points added to the font size of the theme.
     static let fontSizeChange = "fontSizeChange"
@@ -48,6 +52,11 @@ struct LocalRevApp: App {
                         .keyboardShortcut(.downArrow, modifiers: [.option, .command])
                     Button("Previous File") { delegate.selectFile(-1) }
                         .keyboardShortcut(.upArrow, modifiers: [.option, .command])
+                    Divider()
+                    Button("Go Back") { delegate.activeModel?.goBack() }
+                        .keyboardShortcut(.leftArrow, modifiers: [.control, .command])
+                    Button("Go Forward") { delegate.activeModel?.goForward() }
+                        .keyboardShortcut(.rightArrow, modifiers: [.control, .command])
                     Divider()
                     Button("Refresh") { delegate.activeModel?.refresh() }.keyboardShortcut("r")
                     Button("Send Banked Comments") { delegate.sendBanked() }
@@ -227,6 +236,8 @@ private struct WelcomeView: View {
 private struct SettingsView: View {
     @AppStorage(Preferences.theme) private var theme = Theme.matchXcode
     @AppStorage(Preferences.changeColors) private var changeColors = ChangeColors.xcode
+    @AppStorage(Preferences.editor) private var editor = Editor.automatic
+    @AppStorage(Preferences.editorCommand) private var editorCommand = ""
     @State private var installResult: String?
 
     var body: some View {
@@ -239,6 +250,21 @@ private struct SettingsView: View {
             Picker("Changes", selection: $changeColors) {
                 ForEach(ChangeColors.allCases, id: \.self) { Text($0.title) }
             }
+            Picker("Open files in", selection: $editor) {
+                let installed = Editor.installed()
+                if let first = installed.first { Text(first.name).tag(Editor.automatic) }
+                ForEach(installed.dropFirst()) { Text($0.name).tag($0.id) }
+                if editor.hasPrefix("/"), !installed.contains(where: { $0.id == editor }) {
+                    Text(Editor(url: URL(filePath: editor)).name).tag(editor)
+                }
+                Divider()
+                Text("The default app for each file").tag(installed.isEmpty ? Editor.automatic : Editor.systemDefault)
+                Text("A command").tag(Editor.command)
+            }
+            if editor == Editor.command {
+                TextField("Command", text: $editorCommand, prompt: Text("emacsclient -n +{line} {file}"))
+            }
+            Button("Choose Another App…", action: chooseEditor)
             LabeledContent("Claude Code") {
                 VStack(alignment: .leading) {
                     Button("Install /\(SlashCommand.name)") {
@@ -255,5 +281,13 @@ private struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 480)
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func chooseEditor() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(filePath: "/Applications")
+        panel.prompt = "Choose"
+        if panel.runModal() == .OK, let url = panel.url { editor = url.path }
     }
 }

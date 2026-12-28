@@ -36,9 +36,20 @@ struct ReviewView: View {
             } else {
                 VStack(spacing: 0) {
                     HStack {
+                        if model.canGoBack || model.canGoForward {
+                            Group {
+                                Button("Go Back", systemImage: "chevron.left") { model.goBack() }
+                                    .disabled(!model.canGoBack)
+                                    .help("Back to where you were (⌃⌘←)")
+                                Button("Go Forward", systemImage: "chevron.right") { model.goForward() }
+                                    .disabled(!model.canGoForward)
+                                    .help("Forward (⌃⌘→)")
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                        }
                         Text(diff.file.path)
-                            .opensInXcode(model, path: diff.file.path)
-                            .help("⌘-click to open in Xcode")
+                            .opensInEditor(model, path: diff.file.path)
                         if diff.file.oldPath != diff.file.path { Text("was \(diff.file.oldPath)").foregroundStyle(.secondary) }
                         Spacer()
                         Text(model.scope.title).foregroundStyle(.secondary)
@@ -156,8 +167,7 @@ private struct FileRow: View {
             if file.additions > 0 { Text("+\(file.additions)").foregroundStyle(tint(.green)).font(.caption.monospacedDigit()) }
             if file.deletions > 0 { Text("−\(file.deletions)").foregroundStyle(tint(.red)).font(.caption.monospacedDigit()) }
         }
-        .opensInXcode(model, path: file.path)
-        .help("\(file.path)\n⌘-click to open in Xcode")
+        .opensInEditor(model, path: file.path)
     }
 
     /// On the selected row, colors would not stand out from the accent color behind them.
@@ -206,7 +216,7 @@ private struct CommentList: View {
                             .contentShape(.rect)
                         }
                         .buttonStyle(.plain)
-                        .opensInXcode(model, path: comment.path, line: comment.side == .new ? comment.line : nil)
+                        .opensInEditor(model, path: comment.path, line: comment.side == .new ? comment.line : nil)
                         .help(comment.status.title)
                     }
                 }

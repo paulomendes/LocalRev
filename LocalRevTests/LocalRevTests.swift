@@ -58,6 +58,46 @@ struct SearchTests {
     }
 }
 
+struct DefinitionTests {
+    private let lines = """
+    struct Shop {
+        let price = 1
+        func total(
+            of items: [Item],
+            tax rate: Double
+        ) -> Double {
+            if let price = items.first { print(price) }
+            let sum = items.map { item in item.price }
+            for one in items { print(one, rate) }
+            guard let sum = sum else { return price }
+            return sum
+        }
+    }
+    """.components(separatedBy: "\n")
+
+    /// The 1-based line of the definition of the last such name in a line.
+    private func local(_ name: String, line: Int) throws -> Int? {
+        let text = lines[line - 1] as NSString
+        let end = NSMaxRange(text.range(of: name, options: .backwards))
+        let use = try #require(SymbolUse(
+            in: FileText(lines: lines), side: .new, line: line - 1, character: end, language: .forFile("a.swift")))
+        #expect(use.name == name)
+        return DefinitionFinder.localDefinition(of: use, in: lines, path: "a.swift").map { $0.line + 1 }
+    }
+
+    @Test func findsVariablesInScope() throws {
+        #expect(try local("price", line: 7) == 7)
+        #expect(try local("items", line: 8) == 4)
+        #expect(try local("rate", line: 9) == 5)
+        #expect(try local("one", line: 9) == 9)
+        // Not the ones that the lines before keep inside their blocks, nor the one being declared.
+        #expect(try local("price", line: 10) == 2)
+        #expect(try local("sum", line: 11) == 10)
+        #expect(try local("sum", line: 10) == 8)
+        #expect(try local("Item", line: 4) == nil)
+    }
+}
+
 struct DiffLayoutTests {
     /// 100 equal lines, 50 added ones, 100 equal lines. A comment sits below new line 10.
     private let layout = DiffLayout(
@@ -184,6 +224,61 @@ struct HighlighterTests {
         }
     }
 
+    @Test func findsDefinitionsInTheWholeRepository() throws {
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try shell("""
+        git init -q -b main
+        printf 'struct Shop {\\n    func open() {}\\n    func removed() {}\\n}\\n// func open\\n' > Shop.swift
+        printf 'enum State {\\n    case idle, busy(Int)\\n}\\nstruct Door {\\n    func open() { let busy = 1 }\\n}\\n' > Other.swift
+        git add .; git commit -qm one
+        printf 'struct Shop {\\n    func open() {}\\n}\\n' > Shop.swift
+        """)
+        let git = Git(root: folder.path)
+        func find(_ code: String, _ name: String, side: DiffSide = .new) throws -> [String] {
+            let end = NSMaxRange((code as NSString).range(of: name))
+            let use = try #require(SymbolUse(in: FileText(lines: [code]), side: side, line: 0, character: end, language: .forFile("a.swift")))
+            return DefinitionFinder.definitions(of: use, in: [code], path: "Use.swift", git: git, base: git.baseCommit(for: .uncommitted))
+                .map { "\($0.path):\($0.place.line + 1) \($0.place.side)" }
+        }
+        #expect(try find("Shop()", "Shop") == ["Shop.swift:1 new"])
+        #expect(try find("x.open()", "open") == ["Other.swift:5 new", "Shop.swift:2 new"])
+        #expect(try find("Door.open()", "open") == ["Other.swift:5 new"])
+        #expect(try find("state = .busy(1)", "busy") == ["Other.swift:2 new"])
+        #expect(try find("x.removed()", "removed") == [])
+        #expect(try find("x.removed()", "removed", side: .old) == ["Shop.swift:3 old"])
+        #expect(try find("URL(a)", "URL") == [])
+        // Old code means what the change removed, and not what else has that name.
+        try shell("printf 'struct Gate {\\n    func removed() {}\\n}\\n' > Gate.swift")
+        #expect(try find("x.removed()", "removed") == ["Gate.swift:2 new"])
+        #expect(try find("x.removed()", "removed", side: .old) == ["Shop.swift:3 old"])
+    }
+
+    @Test func leavesCallsOutOfTheDeclaredFunctions() throws {
+        let symbols = SymbolIndex(declarations: "    try close(\n  assert isinstance(\n int total(\n  return scale(")
+        #expect(symbols.functions == ["total"])
+    }
+
+    /// For each language: the files, then uses in the form "code|name" with the expected "file:line".
+    /// Use "<file>:<line>|name" to look from inside a file.
+    @Test(arguments: LanguageSample.all) func findsDefinitionsInEveryLanguage(_ sample: LanguageSample) throws {
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try shell("git init -q -b main")
+        for (name, text) in sample.files {
+            try text.write(to: folder.appending(path: name), atomically: true, encoding: .utf8)
+        }
+        let git = Git(root: folder.path)
+        for (use, expected) in sample.uses {
+            let parts = use.components(separatedBy: "|"), place = parts[0].components(separatedBy: ":")
+            let lines = try #require(sample.files[place[0]]).components(separatedBy: "\n"), line = try #require(Int(place[1])) - 1
+            let end = NSMaxRange((lines[line] as NSString).range(of: "\\b\(parts[1])\\b(?!.*\\b\(parts[1])\\b)", options: .regularExpression))
+            let text = FileText(lines: lines, tokens: Highlighter.highlight(lines, language: .forFile(place[0]), symbols: SymbolIndex()))
+            let symbol = try #require(SymbolUse(in: text, side: .new, line: line, character: end, language: .forFile(place[0])), "\(use)")
+            #expect(symbol.name == parts[1])
+            let found = DefinitionFinder.definitions(of: symbol, in: lines, path: place[0], git: git, base: "")
+            #expect(found.map { "\($0.path):\($0.place.line + 1)" } == [expected], "\(use)")
+        }
+    }
+
     @Test func handsEachBatchOverOnce() {
         let store = ReviewStore(root: "/test/\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: store.directory) }
@@ -196,5 +291,30 @@ struct HighlighterTests {
 
         let prompt = CommandLineTool.prompt(for: [item], store: store)
         #expect(prompt.contains("## Comment #3\na.swift:7"))
+    }
+}
+
+struct EditorTests {
+    /// What a command gets as its arguments, one per line.
+    private func arguments(_ command: String, path: String) throws -> String {
+        let process = Process(), pipe = Pipe()
+        process.executableURL = URL(filePath: "/bin/zsh")
+        process.arguments = ["-c", Editor.shellCommand("printf '%s\\n' " + command, line: 7), "zsh", path]
+        process.standardOutput = pipe
+        try process.run()
+        process.waitUntilExit()
+        return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    }
+
+    @Test func handsAnyPathToACommand() throws {
+        for path in ["/a b/it's.py", "/a/$(echo no)`echo no`.py", "/a/\"{line}\".py"] {
+            #expect(try arguments("+{line} {file}", path: path) == "+7\n\(path)\n")
+            #expect(try arguments("-g \"{file}:{line}\"", path: path) == "-g\n\(path):7\n")
+            #expect(try arguments("-g '{file}:{line}'", path: path) == "-g\n\(path):7\n")
+        }
+    }
+
+    @Test func quotesPathsForLinks() {
+        #expect(Editor.link(scheme: "vscode", place: "/a b/c#d.py:7")?.absoluteString == "vscode://file/a%20b/c%23d.py:7")
     }
 }

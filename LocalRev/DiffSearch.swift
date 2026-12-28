@@ -1,8 +1,8 @@
 import AppKit
 import Observation
 
-/// One place where the searched text occurs.
-nonisolated struct SearchMatch: Hashable, Sendable {
+/// A stretch of text within one line of a diff.
+nonisolated struct TextPlace: Hashable, Sendable {
     var side: DiffSide
     /// 0-based.
     var line: Int
@@ -28,11 +28,11 @@ nonisolated enum TextSearch {
 
     /// Goes through the new text, and through the old one where it was changed, so that lines that are equal on both
     /// sides count once.
-    static func matches(of term: String, in diff: FileDiff) -> [SearchMatch] {
-        diff.blocks.flatMap { block -> [SearchMatch] in
-            func matches(_ side: DiffSide, _ lines: Range<Int>) -> [SearchMatch] {
+    static func matches(of term: String, in diff: FileDiff) -> [TextPlace] {
+        diff.blocks.flatMap { block -> [TextPlace] in
+            func matches(_ side: DiffSide, _ lines: Range<Int>) -> [TextPlace] {
                 lines.flatMap { line in
-                    ranges(of: term, in: diff.text(side).lines[line]).map { SearchMatch(side: side, line: line, range: $0) }
+                    ranges(of: term, in: diff.text(side).lines[line]).map { TextPlace(side: side, line: line, range: $0) }
                 }
             }
             return matches(.new, block.new) + (block.isChange ? matches(.old, block.old) : [])
@@ -51,7 +51,7 @@ nonisolated struct FileSearchResult: Identifiable, Sendable {
         var id: ID
         var text: String
         var isChange: Bool
-        var matches: [SearchMatch]
+        var matches: [TextPlace]
     }
 
     var file: ChangedFile
@@ -81,7 +81,7 @@ nonisolated struct FileSearchResult: Identifiable, Sendable {
 final class DiffSearch {
     private struct Location: Equatable {
         var path: String
-        var match: SearchMatch
+        var match: TextPlace
     }
 
     private(set) var term = ""
@@ -92,7 +92,7 @@ final class DiffSearch {
     private(set) var allFieldRequests = 0
 
     /// In the open file.
-    private(set) var matches: [SearchMatch] = []
+    private(set) var matches: [TextPlace] = []
     private var current: Location?
 
     private(set) var results: [FileSearchResult] = []
@@ -114,7 +114,7 @@ final class DiffSearch {
     /// What the diff view marks.
     var highlightedTerm: String { isFindingInFile || isSearchingAll ? term : "" }
 
-    func currentMatch(in path: String?) -> SearchMatch? {
+    func currentMatch(in path: String?) -> TextPlace? {
         highlightedTerm.isEmpty || current?.path != path ? nil : current?.match
     }
 

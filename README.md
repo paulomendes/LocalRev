@@ -11,7 +11,9 @@ a line, and the comment goes straight to your open Claude Code session. Claude's
 
 - Lists every added, changed, renamed and deleted file, and compares the working copy with the last commit, or your
   branch with the one it started from.
-- Colors the code like Xcode 27, with the font from your Xcode settings.
+- Works with any git repository and any programming language, and colors the code like Xcode 27, with the font from your
+  Xcode settings.
+- Goes to the definition of a function, type or variable, also in files that did not change.
 - Finds text in the open file or in every changed file.
 - Numbers every comment and sends its file and line along, so each answer lands in the right place.
 - Sends a comment right away, or banks it so you can send all of them together at the end.
@@ -66,7 +68,9 @@ you run `/local-rev` in that repository.
 | ⌘↩ | Bank the comment you are writing |
 | ⇧⌘↩ | Send the comment you are writing |
 | ⇧⌘S | Send all banked comments |
-| ⌘-click a file name | Open the file in Xcode (also in its context menu) |
+| ⌘-click a file name | Open the file in your editor (also in its context menu) |
+| ⌘-click a name in the code | Go to its definition, anywhere in the repository |
+| ⌃⌘← / ⌃⌘→ | Go back, or forward again |
 | ⌘F | Find in the open file (↩ or ⌘G for the next match, ⇧⌘G for the previous one) |
 | ⇧⌘F | Search every file of the change, including removed lines |
 | ⌘+ / ⌘- / ⌘0 | Larger, smaller or original font size |
@@ -75,7 +79,10 @@ you run `/local-rev` in that repository.
 | ⌘R | Refresh |
 | ⌘O | Open a repository |
 
-The theme and the colors of the changes are in Settings (⌘,).
+Settings (⌘,) has the theme, the colors of the changes, and the editor that opens your files. LocalRev finds Xcode, Visual
+Studio Code, Cursor, Windsurf, Zed, Sublime Text, Android Studio and the JetBrains editors by itself and opens them at the
+right line. You can also choose any other app, or give a command with `{file}` and `{line}`, such as
+`emacsclient -n +{line} {file}`.
 
 ## How it works
 
@@ -97,6 +104,9 @@ rm -r ~/Applications/LocalRev.app ~/.claude/skills/local-rev ~/Library/Applicati
 
 ## Known limits
 
+- ⌘-click finds definitions by how the code is written, without a compiler. When it can't tell which one is meant, it lists
+  them. It doesn't find names from system frameworks or packages outside the repository. In a language it has no rules
+  for, it tries the ones of all the others.
 - Xcode 27 stores no file with its default colors, so LocalRev uses values measured on screen. A theme customized for a
   single workspace is not picked up.
 - There is no ready-made download yet, so you have to build it in Xcode.

@@ -8,7 +8,7 @@ struct DiffView: NSViewRepresentable {
     var theme: Theme
     var changeColors: ChangeColors
     var searchTerm: String
-    var currentMatch: SearchMatch?
+    var currentMatch: TextPlace?
 
     func makeNSView(context: Context) -> DiffContainerView { DiffContainerView(model: model) }
 
@@ -64,6 +64,7 @@ final class DiffContainerView: NSView {
             self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
         canvas.layoutChanged = { [weak self] in self?.resizeDocument() }
         model.reveal = { [weak self] side, line in self?.reveal(side, line: line) }
+        model.select = { [weak self] in self?.select($0) }
         model.moveToChange = { [weak self] step in self?.moveToChange(step) }
     }
 
@@ -73,7 +74,7 @@ final class DiffContainerView: NSView {
 
     func update(
         diff: FileDiff, theme: Theme, changeColors: ChangeColors, comments: [ReviewComment], drafts: [Draft],
-        searchTerm: String, currentMatch: SearchMatch?
+        searchTerm: String, currentMatch: TextPlace?
     ) {
         let isNewFile = diff.file.path != canvas.diff?.file.path
         layer?.backgroundColor = theme.background.cgColor
@@ -122,6 +123,13 @@ final class DiffContainerView: NSView {
         guard let match = canvas.currentMatch, bounds.height > 0 else { return }
         if !canvas.isOnScreen(match) { reveal(match.side, line: match.line + 1) }
         canvas.scrollSideways(to: match)
+    }
+
+    private func select(_ place: TextPlace) {
+        opensAtFirstChange = false
+        if !canvas.isOnScreen(place) { reveal(place.side, line: place.line + 1) }
+        canvas.select(place)
+        canvas.scrollSideways(to: place)
     }
 
     private func resizeDocument() {
@@ -210,13 +218,16 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
     var lineHeight: CGFloat { theme.lineHeight }
 
     var searchTerm = "" { didSet { if searchTerm != oldValue { needsDisplay = true } } }
-    var currentMatch: SearchMatch? { didSet { if currentMatch != oldValue { needsDisplay = true } } }
+    var currentMatch: TextPlace? { didSet { if currentMatch != oldValue { needsDisplay = true } } }
 
     var scroll: CGFloat = 0 { didSet { if scroll != oldValue { positionChanged() } } }
     private var horizontalScroll: CGFloat = 0
     private var offsets: (new: CGFloat, old: CGFloat) = (0, 0)
     private var hovered: (side: DiffSide, line: Int)?
     private var selection: (side: DiffSide, anchor: Position, head: Position)?
+    /// The name under the pointer while ⌘ is down.
+    private var linkedSymbol: SymbolUse? { didSet { if linkedSymbol?.place != oldValue?.place { needsDisplay = true } } }
+    private var modifierMonitor: Any?
     private var cachedLines: [DiffSide: [Int: CTLine]] = [:]
     private var cachedNumbers: [Int: (line: CTLine, width: CGFloat)] = [:]
     private var longestLine: CGFloat = 0
@@ -264,12 +275,12 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
 
     func resetScroll() { horizontalScroll = 0 }
 
-    func isOnScreen(_ match: SearchMatch) -> Bool {
+    func isOnScreen(_ match: TextPlace) -> Bool {
         let top = diffLayout.side(match.side).top(of: match.line) - offset(match.side)
         return top >= 0 && top + theme.lineHeight <= bounds.height
     }
 
-    func scrollSideways(to match: SearchMatch) {
+    func scrollSideways(to match: TextPlace) {
         guard diff?.text(match.side).lines.indices.contains(match.line) == true else { return }
         let line = cachedLine(match.line, match.side), width = paneWidth - gutterWidth
         let from = CTLineGetOffsetForStringIndex(line, match.range.location, nil)
@@ -394,12 +405,18 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
                      with: (block(at: line, side).map(changeColors.color) ?? .systemRed).withAlphaComponent(0.3))
             }
             for range in TextSearch.ranges(of: searchTerm, in: text.lines[line]) {
-                let isCurrent = currentMatch == SearchMatch(side: side, line: line, range: range)
+                let isCurrent = currentMatch == TextPlace(side: side, line: line, range: range)
                 fill(range.location..<NSMaxRange(range), of: drawn, x: textStart, y: y,
                      with: .systemYellow.withAlphaComponent(isCurrent ? 0.45 : 0.25), hasBorder: isCurrent)
             }
             if let selected = selectedCharacters(in: line, side) {
                 fill(selected, of: drawn, x: textStart, y: y, with: theme.selection)
+            }
+            if let place = linkedSymbol?.place, place.side == side, place.line == line {
+                let from = CTLineGetOffsetForStringIndex(drawn, place.range.location, nil)
+                let to = CTLineGetOffsetForStringIndex(drawn, NSMaxRange(place.range), nil)
+                theme.color(.plain).setFill()
+                CGRect(x: textStart - horizontalScroll + from, y: y + baseline + 2, width: to - from, height: 1).fill()
             }
             context.textPosition = CGPoint(x: textStart - horizontalScroll, y: y + baseline)
             CTLineDraw(drawn, context)
@@ -484,14 +501,25 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
 
     override func mouseMoved(with event: NSEvent) { updateHover() }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let modifierMonitor { NSEvent.removeMonitor(modifierMonitor) }
+        // flagsChanged only reaches the view with the focus, which may be a comment.
+        modifierMonitor = window == nil ? nil : NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            self?.updateHover(modifiers: event.modifierFlags)
+            return event
+        }
+    }
+
     override func mouseExited(with event: NSEvent) {
+        linkedSymbol = nil
         if hovered != nil {
             hovered = nil
             needsDisplay = true
         }
     }
 
-    private func updateHover() {
+    private func updateHover(modifiers: NSEvent.ModifierFlags = NSEvent.modifierFlags) {
         guard let window else { return }
         let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
         let isOverCard = cards.values.contains { !$0.view.isHidden && $0.view.frame.contains(point) }
@@ -503,7 +531,10 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
             needsDisplay = true
         }
         let isOverText = target != nil && point.x >= paneStart(target!.side) + gutterWidth
-        if bounds.contains(point), !isOverCard { (isOverText ? NSCursor.iBeam : .arrow).set() }
+        linkedSymbol = isOverText && modifiers.contains(.command) ? symbol(at: point) : nil
+        if bounds.contains(point), !isOverCard {
+            (linkedSymbol != nil ? NSCursor.pointingHand : isOverText ? .iBeam : .arrow).set()
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -516,6 +547,10 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
             guard let line = diffLayout.side(side).line(at: point.y + offset(side)),
                   buttonFrame(side, line: line).insetBy(dx: -3, dy: -3).contains(point) else { return }
             model.startDraft(side: side, line: line + 1)
+            return
+        }
+        if event.modifierFlags.contains(.command) {
+            if let symbol = symbol(at: point) { showDefinition(of: symbol) }
             return
         }
         guard let position = position(at: point, on: side) else { return }
@@ -546,7 +581,79 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
         }
     }
 
+    // MARK: Definitions
+
+    private func symbol(at point: CGPoint) -> SymbolUse? {
+        guard let diff, let side = side(at: point), let line = diffLayout.side(side).line(at: point.y + offset(side)),
+              let position = position(at: point, on: side),
+              let symbol = SymbolUse(
+                  in: diff.text(side), side: side, line: line, character: position.character, language: .forFile(diff.file.name)),
+              frame(of: symbol.place).insetBy(dx: -1, dy: 0).contains(point) else { return nil }
+        return symbol
+    }
+
+    private func frame(of place: TextPlace) -> CGRect {
+        let line = cachedLine(place.line, place.side)
+        let from = CTLineGetOffsetForStringIndex(line, place.range.location, nil)
+        let to = CTLineGetOffsetForStringIndex(line, NSMaxRange(place.range), nil)
+        return CGRect(x: paneStart(place.side) + gutterWidth - horizontalScroll + from,
+                      y: diffLayout.side(place.side).top(of: place.line) - offset(place.side),
+                      width: to - from, height: theme.lineHeight)
+    }
+
+    private func showDefinition(of symbol: SymbolUse) {
+        let path = diff?.file.path
+        Task {
+            let definitions = await model.definitions(of: symbol)
+            // The user may have moved on meanwhile.
+            guard diff?.file.path == path, diff?.text(symbol.place.side).lines.indices.contains(symbol.place.line) == true
+            else { return }
+            let others = definitions.filter { $0.path != path || $0.place != symbol.place }
+            if others.isEmpty {
+                showNote(definitions.isEmpty ? "No definition of “\(symbol.name)” in this repository" : "This is the definition",
+                         at: symbol.place)
+            } else if others.count == 1 {
+                model.go(to: others[0], from: symbol)
+            } else {
+                showMenu(of: others, for: symbol)
+            }
+        }
+    }
+
+    private func showNote(_ text: String, at place: TextPlace) {
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = NSHostingController(rootView: Text(text).padding(10))
+        popover.show(relativeTo: frame(of: place), of: self, preferredEdge: .minY)
+    }
+
+    private func showMenu(of definitions: [Definition], for symbol: SymbolUse) {
+        let menu = NSMenu()
+        for definition in definitions.prefix(30) {
+            let name = definition.typeName.map { "\($0).\(symbol.name)" } ?? symbol.name
+            let item = NSMenuItem(
+                title: "\(name) — \((definition.path as NSString).lastPathComponent):\(definition.place.line + 1)",
+                action: #selector(chooseDefinition), keyEquivalent: "")
+            item.target = self
+            item.toolTip = definition.path
+            item.representedObject = { [model] in model.go(to: definition, from: symbol) }
+            menu.addItem(item)
+        }
+        if definitions.count > 30 { menu.addItem(withTitle: "and \(definitions.count - 30) more", action: nil, keyEquivalent: "") }
+        let frame = frame(of: symbol.place)
+        menu.popUp(positioning: nil, at: CGPoint(x: frame.minX, y: frame.maxY + 4), in: self)
+    }
+
+    @objc private func chooseDefinition(_ item: NSMenuItem) { (item.representedObject as? () -> Void)?() }
+
     // MARK: Selecting and copying
+
+    func select(_ place: TextPlace) {
+        guard diff?.text(place.side).lines.indices.contains(place.line) == true else { return }
+        selection = (place.side, Position(line: place.line, character: place.range.location),
+                     Position(line: place.line, character: NSMaxRange(place.range)))
+        needsDisplay = true
+    }
 
     private func position(at point: CGPoint, on side: DiffSide) -> Position? {
         let layout = diffLayout.side(side)
