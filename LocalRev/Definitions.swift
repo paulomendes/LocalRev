@@ -175,10 +175,15 @@ nonisolated enum DefinitionFinder {
             guard !text.isEmpty, !["#", "//", "*", "/*"].contains(where: text.hasPrefix),
                   text.firstRange(#"^(?:public|private|protected|signals|slots)\b[\w\s]*:$"#) == nil else { continue }
             // The end of a header that takes more than one line.
-            if text.hasPrefix(")") || text.hasPrefix("{") { indent = own + 1; continue }
+            if endsSignature(text) || text.hasPrefix("{") { indent = own + 1; continue }
             return index
         }
         return nil
+    }
+
+    /// Whether a line closes parameters that began on an earlier line: ")", or "}: Props)" after a destructured one.
+    private static func endsSignature(_ text: String) -> Bool {
+        text.hasPrefix(")") || text.firstRange(#"^[}\]]\s*(?::[^=]*)?\)"#) != nil
     }
 
     private static func functionHeader(around line: Int, in lines: [String]) -> Int? {
@@ -218,7 +223,9 @@ nonisolated enum DefinitionFinder {
         var indent = Int.max
         /// Set while going up through the parameters of a declaration that takes more than one line.
         var signatureIndent: Int?
-        for index in stride(from: use.place.line, through: 0, by: -1) {
+        /// The lines of a type written out in a signature, which declares no variables.
+        var skipped = 0..<0
+        for index in stride(from: use.place.line, through: 0, by: -1) where !skipped.contains(index) {
             let line = lines[index], text = line.trimmingCharacters(in: .whitespaces), own = line.indentation
             guard !text.isEmpty, !text.hasPrefix("//"), line.utf8.count < 1000 else { continue }
             var patterns: [String] = []
@@ -236,8 +243,15 @@ nonisolated enum DefinitionFinder {
                     patterns = rules.variables
                 }
                 indent = own
-                if index != use.place.line, isAround, text.hasPrefix(")") || text.hasPrefix("{") {
-                    if text.hasPrefix(")") { signatureIndent = own }
+                if index != use.place.line, isAround, endsSignature(text) || text.hasPrefix("{") {
+                    if endsSignature(text) {
+                        signatureIndent = own
+                        // "}: {", between the destructured names and their types.
+                        if let start = lines[..<index].lastIndex(where: { !$0.isEmpty && $0.indentation <= own }),
+                           lines[start].firstRange(#"^\s*[}\]]\s*:\s*\{\s*$"#) != nil {
+                            skipped = start..<index
+                        }
+                    }
                     // Its first line has the same indentation, and is around the name too.
                     indent = own + 1
                 }

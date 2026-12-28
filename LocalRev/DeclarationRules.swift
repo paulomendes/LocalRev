@@ -158,7 +158,7 @@ nonisolated struct DeclarationRules {
         // These languages declare functions without a keyword, so any line that opens a block may have parameters.
         if isTyped { blocks.append(#"[(,]\s*\#(type)\$?(\#(n))\s*(?:\[[^\]]*\]\s*)?(?:=(?!=)|[,):;]|$)"#) }
         if isScript {
-            blocks.append(#"^\s*(?!(?:if|while|for|switch|else|return)\b)[\w\s#*]+\([^()]*?(?<![\w.:])(\#(n))\b[^()]*\)\s*(?::[^{]*)?\{\s*$"#)
+            blocks.append(#"^\s*(?!\s|(?:if|while|for|switch|else|return)\b)[\w\s#*]+\([^()]*?(?<![\w.:])(\#(n))\b[^()]*\)\s*(?::[^{]*)?\{\s*$"#)
             blocks.append(#"[(,]\s*(?:\w+\s+)*(\#(n))\s*\??\s*:.*(?:=>|\{\s*$)"#)
         }
 
@@ -166,6 +166,8 @@ nonisolated struct DeclarationRules {
         parameters = [#"\#(Self.functionKeyword).*?[(,{\[]\s*(?:mut\s+|&|\.\.\.|\*{1,2})*(\#(n))\b\#(end)"#]
         if isTyped { parameters.append(#"[(,]\s*(?:[\w?|\\]+\s+)?&?(?:\.\.\.)?\$(\#(n))\b"#) }
         parameterLines = [#"^\s*(?:(?:mut|val|var|public|private|protected|readonly)\s+)*(?:\.\.\.|\*{1,2}|\$)?(\#(n))\b\#(end)"#]
+        // Destructured names, like the second one in "size, color: tint,".
+        if isScript { parameterLines.append(#"(?:^|,)\s*(?:\.\.\.)?(?:\w+\s*:\s*)?(\#(n))\s*(?:[,=]|$)"#) }
         if isTyped { parameterLines.append(#"^\s*\#(type)\$?(\#(n))\s*(?:\[[^\]]*\]\s*)?(?:[=,)]|$)"#) }
     }
 

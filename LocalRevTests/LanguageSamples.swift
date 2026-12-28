@@ -59,7 +59,37 @@ struct LanguageSample: CustomTestStringConvertible {
           const shop = new Shop();
           return draw(`${size}px ${shop.name(tint)}`, rest);
         }
+        """, "Row.tsx": """
+        export function Row({
+          size,
+          color: tint = "red",
+          ...rest
+        }: RowProps) {
+          return draw(size, tint, rest);
+        }
+        export const Cell = ({
+          size, color,
+        }) => {
+          if (size) {
+            return draw(size, color);
+          }
+        };
+        export function List({
+          size,
+        }: {
+          size: number;
+        }) {
+          return draw(size);
+        }
+        """, "other.ts": """
+        export class Other {
+          size = 1;
+          tint = 2;
+          color = 3;
+        }
         """], uses: [
+            ("Row.tsx:6|size", "Row.tsx:2"), ("Row.tsx:6|tint", "Row.tsx:3"), ("Row.tsx:6|rest", "Row.tsx:4"),
+            ("Row.tsx:12|size", "Row.tsx:9"), ("Row.tsx:12|color", "Row.tsx:9"), ("Row.tsx:20|size", "Row.tsx:16"),
             ("Card.tsx:11|Shop", "Card.tsx:4"), ("Card.tsx:12|size", "Card.tsx:7"), ("Card.tsx:12|tint", "Card.tsx:8"),
             ("Card.tsx:12|rest", "Card.tsx:9"), ("Card.tsx:12|shop", "Card.tsx:11"),
         ]),
