@@ -7,13 +7,16 @@ struct DiffView: NSViewRepresentable {
     var diff: FileDiff
     var theme: Theme
     var changeColors: ChangeColors
+    var searchTerm: String
+    var currentMatch: SearchMatch?
 
     func makeNSView(context: Context) -> DiffContainerView { DiffContainerView(model: model) }
 
     func updateNSView(_ view: DiffContainerView, context: Context) {
         view.update(
             diff: diff, theme: theme, changeColors: changeColors,
-            comments: model.comments(in: diff.file.path), drafts: model.drafts.filter { $0.path == diff.file.path })
+            comments: model.comments(in: diff.file.path), drafts: model.drafts.filter { $0.path == diff.file.path },
+            searchTerm: searchTerm, currentMatch: currentMatch)
     }
 }
 
@@ -69,7 +72,8 @@ final class DiffContainerView: NSView {
     override var isFlipped: Bool { true }
 
     func update(
-        diff: FileDiff, theme: Theme, changeColors: ChangeColors, comments: [ReviewComment], drafts: [Draft]
+        diff: FileDiff, theme: Theme, changeColors: ChangeColors, comments: [ReviewComment], drafts: [Draft],
+        searchTerm: String, currentMatch: SearchMatch?
     ) {
         let isNewFile = diff.file.path != canvas.diff?.file.path
         layer?.backgroundColor = theme.background.cgColor
@@ -79,10 +83,15 @@ final class DiffContainerView: NSView {
         let progress = scrollLimit > 0 ? scrollView.contentView.bounds.minY / scrollLimit : 0
         canvas.update(diff: diff, theme: theme, changeColors: changeColors, comments: comments, drafts: drafts)
         if isResized { scroll(to: progress * scrollLimit) }
+        let isNewMatch = currentMatch != nil && currentMatch != canvas.currentMatch
+        canvas.searchTerm = searchTerm
+        canvas.currentMatch = currentMatch
         if isNewFile {
             canvas.resetScroll()
             opensAtFirstChange = true
             showFirstChange()
+        } else if isNewMatch {
+            showCurrentMatch()
         }
     }
 
@@ -99,12 +108,20 @@ final class DiffContainerView: NSView {
         showFirstChange()
     }
 
-    /// A file opens at its first change, which is what there is to review.
+    /// A file opens at its first change, which is what there is to review, or at the match that the user picked.
     private func showFirstChange() {
         guard opensAtFirstChange, bounds.height > 0 else { return }
         opensAtFirstChange = false
         scroll(to: 0)
-        if let first = canvas.diff?.blocks.first(where: \.isChange) { reveal(first) }
+        if canvas.currentMatch != nil {
+            showCurrentMatch()
+        } else if let first = canvas.diff?.blocks.first(where: \.isChange) { reveal(first) }
+    }
+
+    private func showCurrentMatch() {
+        guard let match = canvas.currentMatch, bounds.height > 0 else { return }
+        if !canvas.isOnScreen(match) { reveal(match.side, line: match.line + 1) }
+        canvas.scrollSideways(to: match)
     }
 
     private func resizeDocument() {
@@ -192,6 +209,9 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
     private var changeColors = ChangeColors.xcode
     var lineHeight: CGFloat { theme.lineHeight }
 
+    var searchTerm = "" { didSet { if searchTerm != oldValue { needsDisplay = true } } }
+    var currentMatch: SearchMatch? { didSet { if currentMatch != oldValue { needsDisplay = true } } }
+
     var scroll: CGFloat = 0 { didSet { if scroll != oldValue { positionChanged() } } }
     private var horizontalScroll: CGFloat = 0
     private var offsets: (new: CGFloat, old: CGFloat) = (0, 0)
@@ -243,6 +263,22 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
     }
 
     func resetScroll() { horizontalScroll = 0 }
+
+    func isOnScreen(_ match: SearchMatch) -> Bool {
+        let top = diffLayout.side(match.side).top(of: match.line) - offset(match.side)
+        return top >= 0 && top + theme.lineHeight <= bounds.height
+    }
+
+    func scrollSideways(to match: SearchMatch) {
+        guard diff?.text(match.side).lines.indices.contains(match.line) == true else { return }
+        let line = cachedLine(match.line, match.side), width = paneWidth - gutterWidth
+        let from = CTLineGetOffsetForStringIndex(line, match.range.location, nil)
+        let to = CTLineGetOffsetForStringIndex(line, NSMaxRange(match.range), nil)
+        guard from < horizontalScroll || to > horizontalScroll + width else { return }
+        // At the start of the line when the match fits there, and in the middle otherwise.
+        horizontalScroll = to <= width ? 0 : min(max((from + to - width) / 2, 0), horizontalLimit)
+        needsDisplay = true
+    }
 
     private func rebuildLayout() {
         guard let diff else { return }
@@ -357,6 +393,11 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
                 fill(emphasis.location..<NSMaxRange(emphasis), of: drawn, x: textStart, y: y,
                      with: (block(at: line, side).map(changeColors.color) ?? .systemRed).withAlphaComponent(0.3))
             }
+            for range in TextSearch.ranges(of: searchTerm, in: text.lines[line]) {
+                let isCurrent = currentMatch == SearchMatch(side: side, line: line, range: range)
+                fill(range.location..<NSMaxRange(range), of: drawn, x: textStart, y: y,
+                     with: .systemYellow.withAlphaComponent(isCurrent ? 0.45 : 0.25), hasBorder: isCurrent)
+            }
             if let selected = selectedCharacters(in: line, side) {
                 fill(selected, of: drawn, x: textStart, y: y, with: theme.selection)
             }
@@ -370,11 +411,18 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
         diff?.blocks.first { ($0.isChange) && (side == .new ? $0.new : $0.old).contains(line) }
     }
 
-    private func fill(_ range: Range<Int>, of line: CTLine, x: CGFloat, y: CGFloat, with color: NSColor) {
+    private func fill(_ range: Range<Int>, of line: CTLine, x: CGFloat, y: CGFloat, with color: NSColor, hasBorder: Bool = false) {
         let from = CTLineGetOffsetForStringIndex(line, range.lowerBound, nil)
         let to = CTLineGetOffsetForStringIndex(line, range.upperBound, nil)
         color.setFill()
-        CGRect(x: x - horizontalScroll + from, y: y, width: max(to - from, 3), height: theme.lineHeight).fill(using: .sourceOver)
+        let frame = CGRect(x: x - horizontalScroll + from, y: y, width: max(to - from, 3), height: theme.lineHeight)
+        frame.fill(using: .sourceOver)
+        if hasBorder {
+            color.withAlphaComponent(1).setStroke()
+            let border = NSBezierPath(rect: frame.insetBy(dx: 0.75, dy: 0.75))
+            border.lineWidth = 1.5
+            border.stroke()
+        }
     }
 
     private func drawButton(_ side: DiffSide, line: Int) {

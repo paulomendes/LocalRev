@@ -38,6 +38,26 @@ struct DiffTests {
     }
 }
 
+struct SearchTests {
+    @Test func findsEveryMatchInALine() {
+        #expect(TextSearch.ranges(of: "ab", in: "👧 ab AB xabx") == [
+            NSRange(location: 3, length: 2), NSRange(location: 6, length: 2), NSRange(location: 10, length: 2),
+        ])
+        #expect(TextSearch.ranges(of: "", in: "ab").isEmpty)
+    }
+
+    @Test func countsEqualLinesOnceAndRemovedLinesToo() throws {
+        var diff = FileDiff(file: ChangedFile(path: "a", oldPath: "a", status: .modified))
+        diff.old.lines = ["same x", "old x x", "end"]
+        diff.new.lines = ["same x", "new x", "end"]
+        diff.blocks = try #require(DiffBlock.blocks(changes: [.init(old: 1..<2, new: 1..<2)], oldCount: 3, newCount: 3))
+        #expect(TextSearch.matches(of: "X", in: diff).map { "\($0.side) \($0.line)" } == ["new 0", "new 1", "old 1", "old 1"])
+        let lines = try #require(FileSearchResult(term: "x", diff: diff)).lines
+        #expect(lines.map(\.isChange) == [false, true, true])
+        #expect(lines.map(\.matches.count) == [1, 1, 2])
+    }
+}
+
 struct DiffLayoutTests {
     /// 100 equal lines, 50 added ones, 100 equal lines. A comment sits below new line 10.
     private let layout = DiffLayout(

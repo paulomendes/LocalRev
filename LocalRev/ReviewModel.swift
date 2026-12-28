@@ -60,9 +60,11 @@ final class ReviewModel {
     @ObservationIgnored var reveal: ((DiffSide, Int) -> Void)?
     @ObservationIgnored var moveToChange: ((Int) -> Void)?
 
-    @ObservationIgnored private let git: Git
+    @ObservationIgnored private(set) lazy var search = DiffSearch(model: self)
+    @ObservationIgnored let git: Git
     @ObservationIgnored private let store: ReviewStore
-    @ObservationIgnored private var base = ""
+    /// The commit that the working copy is compared with.
+    @ObservationIgnored private(set) var base = ""
     @ObservationIgnored private var symbols = SymbolIndex()
     @ObservationIgnored private var scopeWasChosen = false
     @ObservationIgnored private var watchers: [FileWatcher] = []
@@ -144,6 +146,7 @@ final class ReviewModel {
         base = result.3
         if files != result.4 { files = result.4 }
         isLoading = false
+        search.changedFilesChanged()
 
         if let selectedPath, files.contains(where: { $0.path == selectedPath }) {
             loadDiff()
@@ -174,6 +177,7 @@ final class ReviewModel {
         diffTask?.cancel()
         guard let file = files.first(where: { $0.path == selectedPath }) else {
             diff = nil
+            search.openFileChanged()
             return
         }
         let base = base, git = git, symbols = symbols
@@ -184,6 +188,7 @@ final class ReviewModel {
             guard !Task.isCancelled else { return }
             moveComments(in: loaded)
             diff = loaded
+            search.openFileChanged()
             if let target = pendingReveal, target.path == file.path {
                 pendingReveal = nil
                 // After the diff view has laid out the new file.

@@ -6,10 +6,11 @@ struct ReviewView: View {
     @AppStorage(Preferences.changeColors) private var changeColors = ChangeColors.xcode
     @AppStorage(Preferences.fontSizeChange) private var fontSizeChange = 0.0
     @State private var theme = Theme.current(choice: Theme.matchXcode, appearance: NSApp.effectiveAppearance)
+    @State private var columns = NavigationSplitViewVisibility.automatic
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columns) {
             Sidebar(model: model).navigationSplitViewColumnWidth(min: 200, ideal: 280, max: 500)
         } detail: {
             detail
@@ -21,6 +22,7 @@ struct ReviewView: View {
         .toolbar { toolbar }
         .onChange(of: themeChoice, initial: true) { loadTheme() }
         .onChange(of: colorScheme) { loadTheme() }
+        .onChange(of: model.search.allFieldRequests) { columns = .all }
         // Xcode's settings may have changed while the user was there.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in loadTheme() }
     }
@@ -48,7 +50,13 @@ struct ReviewView: View {
                     .frame(height: 28)
                     .background(.bar)
                     Divider()
-                    DiffView(model: model, diff: diff, theme: theme.resized(by: fontSizeChange), changeColors: changeColors)
+                    if model.search.isFindingInFile {
+                        FindBar(search: model.search)
+                        Divider()
+                    }
+                    DiffView(model: model, diff: diff, theme: theme.resized(by: fontSizeChange), changeColors: changeColors,
+                             searchTerm: model.search.highlightedTerm,
+                             currentMatch: model.search.currentMatch(in: diff.file.path))
                 }
             }
         } else if model.isLoading || !model.files.isEmpty {
@@ -108,6 +116,15 @@ private struct Sidebar: View {
     }
 
     var body: some View {
+        Group {
+            if model.search.isSearchingAll { SearchResultsList(model: model) } else { fileList }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !model.review.comments.isEmpty { CommentList(model: model) }
+        }
+    }
+
+    private var fileList: some View {
         List(selection: Binding { model.selectedPath } set: { if let path = $0 { model.selectedPath = path } }) {
             ForEach(folders, id: \.name) { folder in
                 Section(folder.name.isEmpty ? model.name : folder.name) {
@@ -116,9 +133,6 @@ private struct Sidebar: View {
             }
         }
         .searchable(text: $filter, placement: .sidebar, prompt: "Filter files")
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !model.review.comments.isEmpty { CommentList(model: model) }
-        }
     }
 }
 

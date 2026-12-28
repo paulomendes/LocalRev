@@ -68,6 +68,16 @@ nonisolated struct FileDiff: Sendable {
     func text(_ side: DiffSide) -> FileText { side == .new ? new : old }
 
     static func load(_ file: ChangedFile, base: String, git: Git, symbols: SymbolIndex) -> FileDiff {
+        var diff = loadText(file, base: base, git: git)
+        let language = Language.forFile(file.name)
+        diff.old.tokens = Highlighter.highlight(diff.old.lines, language: language, symbols: symbols)
+        diff.new.tokens = Highlighter.highlight(diff.new.lines, language: language, symbols: symbols)
+        diff.markEmphasis()
+        return diff
+    }
+
+    /// The diff without colors, which take most of the time.
+    static func loadText(_ file: ChangedFile, base: String, git: Git) -> FileDiff {
         var diff = FileDiff(file: file)
         for attempt in 0..<4 {
             if attempt > 0 { usleep(60_000) }
@@ -84,11 +94,9 @@ nonisolated struct FileDiff: Sendable {
             }
             guard let blocks = DiffBlock.blocks(changes: changes, oldCount: old.count, newCount: new.count) else { continue }
 
-            let language = Language.forFile(file.name)
-            diff.old = FileText(lines: old, tokens: Highlighter.highlight(old, language: language, symbols: symbols))
-            diff.new = FileText(lines: new, tokens: Highlighter.highlight(new, language: language, symbols: symbols))
+            diff.old = FileText(lines: old)
+            diff.new = FileText(lines: new)
             diff.blocks = blocks
-            diff.markEmphasis()
             return diff
         }
         diff.notice = "This file is changing right now."

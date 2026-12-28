@@ -12,6 +12,7 @@ a line, and the comment goes straight to your open Claude Code session. Claude's
 - Lists every added, changed, renamed and deleted file, and compares the working copy with the last commit, or your
   branch with the one it started from.
 - Colors the code like Xcode 27, with the font from your Xcode settings.
+- Finds text in the open file or in every changed file.
 - Numbers every comment and sends its file and line along, so each answer lands in the right place.
 - Sends a comment right away, or banks it so you can send all of them together at the end.
 - Works without Claude Code too, as a plain diff viewer.
@@ -66,6 +67,8 @@ you run `/local-rev` in that repository.
 | ⇧⌘↩ | Send the comment you are writing |
 | ⇧⌘S | Send all banked comments |
 | ⌘-click a file name | Open the file in Xcode (also in its context menu) |
+| ⌘F | Find in the open file (↩ or ⌘G for the next match, ⇧⌘G for the previous one) |
+| ⇧⌘F | Search every file of the change, including removed lines |
 | ⌘+ / ⌘- / ⌘0 | Larger, smaller or original font size |
 | ⌃⌘↓ / ⌃⌘↑ | Next or previous change |
 | ⌥⌘↓ / ⌥⌘↑ | Next or previous file |

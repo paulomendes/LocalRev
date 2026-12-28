@@ -54,8 +54,26 @@ final class KeyWindow: NSWindow {
         await waitUntil { model.diff != nil && window.contentView.flatMap { canvas(in: $0) }?.diffLayout.new.lineCount == 80 }
         #expect(model.connection == .none)
 
-        // The plus button of line 3.
+        // Finding text shows the match, wherever it is.
         let canvas = try #require(window.contentView.flatMap { self.canvas(in: $0) })
+        model.search.openFileField()
+        model.search.look(for: "value7", jumps: true)
+        await waitUntil { canvas.currentMatch != nil }
+        #expect(model.search.matches.map(\.line) == [6] + Array(69...78))
+        model.search.step(-1)
+        await waitUntil { canvas.currentMatch?.line == 78 }
+        #expect(canvas.currentMatch.map(canvas.isOnScreen) == true)
+        model.search.closeFileField()
+        model.search.openAllField()
+        await waitUntil { !model.search.results.isEmpty }
+        #expect(model.search.results.map(\.file.path) == ["a.swift"])
+        model.search.show(try #require(model.search.results.first?.lines.first))
+        await waitUntil { canvas.currentMatch?.line == 6 }
+        #expect(canvas.currentMatch.map(canvas.isOnScreen) == true)
+        model.search.closeAllField()
+        model.reveal?(.new, 1)
+
+        // The plus button of line 3.
         let point = canvas.convert(CGPoint(x: 45, y: canvas.diffLayout.new.top(of: 2) + 10), to: nil)
         window.sendEvent(try #require(NSEvent.mouseEvent(
             with: .leftMouseDown, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,

@@ -23,6 +23,15 @@ struct LocalRevApp: App {
                 CommandGroup(replacing: .newItem) {
                     Button("Open Repository…") { delegate.chooseRepository() }.keyboardShortcut("o")
                 }
+                CommandGroup(after: .pasteboard) {
+                    Divider()
+                    Button("Find in File") { delegate.activeModel?.search.openFileField() }.keyboardShortcut("f")
+                    Button("Find in All Changed Files") { delegate.activeModel?.search.openAllField() }
+                        .keyboardShortcut("f", modifiers: [.command, .shift])
+                    Button("Find Next") { delegate.activeModel?.search.step(1) }.keyboardShortcut("g")
+                    Button("Find Previous") { delegate.activeModel?.search.step(-1) }
+                        .keyboardShortcut("g", modifiers: [.command, .shift])
+                }
                 CommandGroup(before: .toolbar) {
                     Button("Increase Font Size") { Preferences.changeFontSize(by: 1) }.keyboardShortcut("+")
                     Button("Decrease Font Size") { Preferences.changeFontSize(by: -1) }.keyboardShortcut("-")
