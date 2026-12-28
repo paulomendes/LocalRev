@@ -73,6 +73,21 @@ final class KeyWindow: NSWindow {
         model.search.closeAllField()
         model.reveal?(.new, 1)
 
+        // ⌘-click goes to a definition in another file, and back.
+        try "let a = 1\nfunc outside() {}\n".write(to: folder.appending(path: "b.swift"), atomically: true, encoding: .utf8)
+        let use = try #require(SymbolUse(in: FileText(lines: ["outside()"]), side: .new, line: 0, character: 2))
+        await waitUntil { model.files.count == 2 }
+        let definitions = await model.definitions(of: use)
+        #expect(definitions.map(\.path) == ["b.swift"])
+        model.go(to: try #require(definitions.first), from: use)
+        await waitUntil { canvas.diff?.file.path == "b.swift" }
+        #expect(canvas.diff?.file.path == "b.swift")
+        model.goBack()
+        await waitUntil { canvas.diff?.file.path == "a.swift" }
+        #expect(canvas.diff?.file.path == "a.swift")
+        #expect(model.canGoForward && !model.canGoBack)
+        model.reveal?(.new, 1)
+
         // The plus button of line 3.
         let point = canvas.convert(CGPoint(x: 45, y: canvas.diffLayout.new.top(of: 2) + 10), to: nil)
         window.sendEvent(try #require(NSEvent.mouseEvent(

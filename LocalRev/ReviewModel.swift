@@ -53,11 +53,17 @@ final class ReviewModel {
     private(set) var collapsedComments: Set<Int> = []
 
     var selectedPath: String? {
-        didSet { if selectedPath != oldValue { loadDiff() } }
+        didSet {
+            guard selectedPath != oldValue else { return }
+            if visitedPath != selectedPath { leaveVisitedFile() }
+            loadDiff()
+        }
     }
 
     /// Moves the diff to a line or a change. Set by the diff view while it is on screen.
     @ObservationIgnored var reveal: ((DiffSide, Int) -> Void)?
+    /// Moves to some text and selects it.
+    @ObservationIgnored var select: ((TextPlace) -> Void)?
     @ObservationIgnored var moveToChange: ((Int) -> Void)?
 
     @ObservationIgnored private(set) lazy var search = DiffSearch(model: self)
@@ -72,7 +78,19 @@ final class ReviewModel {
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var needsRefresh = false
     @ObservationIgnored private var diffTask: Task<Void, Never>?
-    @ObservationIgnored private var pendingReveal: (path: String, side: DiffSide, line: Int)?
+    /// What to do once a file is on screen.
+    @ObservationIgnored private var pendingReveal: (path: String, reveal: () -> Void)?
+
+    private struct Location {
+        var path: String
+        var place: TextPlace
+    }
+    /// Where the user has been, the last place at the end.
+    private var backLocations: [Location] = []
+    private var forwardLocations: [Location] = []
+    @ObservationIgnored private var location: Location?
+    /// A file outside the change that is listed only while it is open.
+    @ObservationIgnored private var visitedPath: String?
 
     init(root: String) {
         self.root = root
@@ -129,7 +147,7 @@ final class ReviewModel {
 
     private func reload() async {
         let git = git, chosen = scopeWasChosen ? scope : nil
-        let commented = Set(review.comments.map(\.path))
+        let commented = Set(review.comments.map(\.path) + [visitedPath].compactMap(\.self))
         let result = await Task.detached(priority: .userInitiated) {
             let bases = git.baseBranches()
             let scopes = [.uncommitted, .lastCommit] + bases.map { ReviewScope.branch(base: $0.name) }
@@ -192,7 +210,7 @@ final class ReviewModel {
             if let target = pendingReveal, target.path == file.path {
                 pendingReveal = nil
                 // After the diff view has laid out the new file.
-                DispatchQueue.main.async { self.reveal?(target.side, target.line) }
+                DispatchQueue.main.async(execute: target.reveal)
             }
         }
     }
@@ -207,11 +225,16 @@ final class ReviewModel {
 
     func show(_ comment: ReviewComment) {
         collapsedComments.remove(comment.number)
-        if selectedPath == comment.path, diff?.file.path == comment.path {
-            reveal?(comment.side, comment.line)
+        open(comment.path) { [weak self] in self?.reveal?(comment.side, comment.line) }
+    }
+
+    /// Opens a file, and then moves to a place in it.
+    private func open(_ path: String, then reveal: @escaping () -> Void) {
+        if selectedPath == path, diff?.file.path == path {
+            reveal()
         } else {
-            pendingReveal = (comment.path, comment.side, comment.line)
-            selectedPath = comment.path
+            pendingReveal = (path, reveal)
+            selectedPath = path
         }
     }
 
@@ -345,16 +368,63 @@ final class ReviewModel {
         return min(max(line, 1), max(lines.count, 1))
     }
 
-    // MARK: Xcode
+    // MARK: Definitions
+
+    var canGoBack: Bool { !backLocations.isEmpty }
+    var canGoForward: Bool { !forwardLocations.isEmpty }
+
+    func definitions(of symbol: SymbolUse) async -> [Definition] {
+        guard let diff else { return [] }
+        let lines = diff.text(symbol.place.side).lines, git = git, base = base
+        // The old text of a renamed file is still the same file here.
+        let path = diff.file.path
+        return await Task.detached(priority: .userInitiated) {
+            DefinitionFinder.definitions(of: symbol, in: lines, path: path, git: git, base: base)
+        }.value
+    }
+
+    func go(to definition: Definition, from symbol: SymbolUse) {
+        guard let path = diff?.file.path else { return }
+        backLocations.append(Location(path: path, place: symbol.place))
+        forwardLocations = []
+        go(to: Location(path: definition.path, place: definition.place))
+    }
+
+    func goBack() {
+        guard let target = backLocations.popLast() else { return NSSound.beep() }
+        if let location { forwardLocations.append(location) }
+        go(to: target)
+    }
+
+    func goForward() {
+        guard let target = forwardLocations.popLast() else { return NSSound.beep() }
+        if let location { backLocations.append(location) }
+        go(to: target)
+    }
+
+    private func go(to target: Location) {
+        location = target
+        if !files.contains(where: { $0.path == target.path }) {
+            leaveVisitedFile()
+            visitedPath = target.path
+            files.append(ChangedFile(path: target.path, oldPath: target.path, status: .unchanged))
+        }
+        open(target.path) { [weak self] in self?.select?(target.place) }
+    }
+
+    private func leaveVisitedFile() {
+        guard let path = visitedPath else { return }
+        visitedPath = nil
+        if comments(in: path).isEmpty { files.removeAll { $0.path == path && $0.status == .unchanged } }
+    }
+
+    // MARK: Editing
 
     func isOnDisk(_ path: String) -> Bool { FileManager.default.fileExists(atPath: root + "/" + path) }
 
-    func openInXcode(_ path: String, line: Int? = nil) {
+    func openInEditor(_ path: String, line: Int? = nil) {
         guard isOnDisk(path) else { return NSSound.beep() }
-        let process = Process()
-        process.executableURL = URL(filePath: "/usr/bin/xed")
-        process.arguments = (line.map { ["--line", String($0)] } ?? []) + [root + "/" + path]
-        do { try process.run() } catch { NSSound.beep() }
+        Editor.open(root + "/" + path, line: line, in: root)
     }
 
     // MARK: Claude Code

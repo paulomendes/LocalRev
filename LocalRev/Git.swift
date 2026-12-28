@@ -3,7 +3,7 @@ import Foundation
 nonisolated struct ChangedFile: Identifiable, Hashable, Sendable {
     enum Status: String, Sendable {
         case added = "A", modified = "M", deleted = "D", renamed = "R"
-        /// Not part of the change, listed because it has comments.
+        /// Not part of the change. Listed because it has comments, or because the user went to a definition in it.
         case unchanged = "–"
     }
 
@@ -136,9 +136,26 @@ nonisolated struct Git: Sendable {
         let extensions = Set(paths.map { ($0 as NSString).pathExtension }).filter { !$0.isEmpty }
         guard !extensions.isEmpty else { return SymbolIndex() }
         let pattern = "(^|[^A-Za-z0-9_])(\(SymbolIndex.keywords.joined(separator: "|"))) +[A-Za-z_][A-Za-z0-9_]*"
+        // The second one is for languages that write a type before the name of a function, and no keyword.
+        let typed = "^[A-Za-z_ \t][A-Za-z0-9_<>,:*&? \t]*[ *&:][A-Za-z_][A-Za-z0-9_]*\\("
         let data = Self.run(
-            ["grep", "-hoIE", "--untracked", pattern, "--"] + extensions.sorted().map { "*.\($0)" }, in: root)
+            ["grep", "-hoIE", "--untracked", "-e", pattern, "-e", typed, "--"] + extensions.sorted().map { "*.\($0)" }, in: root)
         return SymbolIndex(declarations: data.map { String(decoding: $0, as: UTF8.self) } ?? "")
+    }
+
+    /// Finds the lines with a word, in the working copy or in a commit. Line numbers are 0-based.
+    /// Looks in files whose code can use the names of the code in `path`.
+    func lines(withWord word: String, inFilesLike path: String, commit: String?) -> [(path: String, line: Int, text: String)] {
+        let extensions = DeclarationRules.relatedExtensions(to: path)
+        let files = extensions.isEmpty ? [":(glob)**/" + (path as NSString).lastPathComponent] : extensions.map { "*.\($0)" }
+        let data = Self.run(
+            ["grep", "-nIzwF"] + (commit == nil ? ["--untracked"] : []) + ["-e", word] + (commit.map { [$0] } ?? []) + ["--"] + files,
+            in: root)
+        return (data ?? Data()).split(separator: UInt8(ascii: "\n")).compactMap { line in
+            let fields = line.split(separator: 0, maxSplits: 2, omittingEmptySubsequences: false).map { String(decoding: $0, as: UTF8.self) }
+            guard fields.count == 3, let number = Int(fields[1]) else { return nil }
+            return (String(fields[0].dropFirst(commit.map { $0.count + 1 } ?? 0)), number - 1, fields[2])
+        }
     }
 
     // MARK: Running git

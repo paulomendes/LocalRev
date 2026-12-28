@@ -25,16 +25,26 @@ nonisolated struct SymbolIndex: Sendable {
     private(set) var functions: Set<String> = []
     private(set) var variables: Set<String> = []
 
-    private static let typeKeywords: Set = ["class", "struct", "enum", "protocol", "actor", "typealias", "interface", "trait", "type"]
-    private static let functionKeywords: Set = ["func", "def", "function", "fn", "fun"]
-    private static let variableKeywords: Set = ["var", "let", "case", "val", "const"]
+    private static let typeKeywords: Set = ["class", "struct", "enum", "protocol", "actor", "typealias", "interface", "trait", "type",
+                                            "union", "record", "object", "module", "mod", "namespace", "mixin", "class_name", "defmodule"]
+    private static let functionKeywords: Set = ["func", "def", "defp", "function", "fn", "fun", "sub"]
+    private static let variableKeywords: Set = ["var", "let", "case", "val", "const", "static"]
+    /// What a line may start with that looks like "type name(", but calls the function.
+    private static let statementKeywords: Set = ["return", "else", "new", "throw", "await", "yield", "delete", "case", "in", "not", "and", "or", "if", "while"]
     static let keywords = (typeKeywords.union(functionKeywords).union(variableKeywords)).sorted()
 
     init() {}
 
-    /// Reads lines that end in "<keyword> <name>".
+    /// Reads lines that end in "<keyword> <name>" or in "<type> <name>(".
     init(declarations: String) {
         for line in declarations.split(separator: "\n") {
+            if line.last == "(" {
+                let words = line.dropLast().split { !$0.isLetter && !$0.isNumber && $0 != "_" }
+                if words.count >= 2, !words.contains(where: { Self.statementKeywords.contains(String($0)) }) {
+                    functions.insert(String(words[words.count - 1]))
+                }
+                continue
+            }
             let words = line.split(separator: " ")
             guard words.count >= 2 else { continue }
             let keyword = String(words[words.count - 2].drop { !$0.isLetter }), name = String(words[words.count - 1])
@@ -58,50 +68,67 @@ nonisolated struct Language: Sendable {
     var multilineQuotes: [String] = []
     /// Whether "#name" is a compiler directive, and not a comment or a plain word.
     var hasDirectives = false
-    var typeKeywords: Set<String> = ["class", "struct", "enum", "protocol", "actor", "typealias", "interface", "trait", "extension"]
-    var declarationKeywords: Set<String> = ["func", "var", "let", "case", "def", "function", "fn", "fun", "val", "const"]
+    var typeKeywords: Set<String> = ["class", "struct", "enum", "protocol", "actor", "typealias", "interface", "trait", "extension",
+                                      "union", "record", "module", "namespace", "mixin", "class_name", "defmodule", "impl", "object"]
+    var declarationKeywords: Set<String> = ["func", "var", "let", "case", "def", "defp", "function", "fn", "fun", "sub", "val", "const"]
 
     private static func words(_ text: String) -> Set<String> { Set(text.split(separator: " ").map(String.init)) }
 
     static func forFile(_ name: String) -> Language {
-        switch (name as NSString).pathExtension.lowercased() {
+        let file = (name as NSString).lastPathComponent.lowercased()
+        let ext = ["dockerfile", "makefile", ".gitignore", ".env"].contains(file) ? "sh"
+            : ["gemfile", "rakefile", "podfile", "fastfile"].contains(file) ? "rb" : (file as NSString).pathExtension
+        return switch ext {
         case "swift":
             Language(
                 keywords: words("actor any as associatedtype async await borrowing break case catch class consuming continue convenience default defer deinit didSet do dynamic else enum extension fallthrough false fileprivate final for func get guard if import in indirect infix init inout internal is isolated lazy let mutating nil nonisolated nonmutating open operator optional override package postfix precedencegroup prefix private protocol public repeat required rethrows return self Self sending set some static struct subscript super switch throw throws true try typealias unowned var weak where while willSet"),
                 lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), quotes: ["\""],
                 multilineQuotes: ["\"\"\""], hasDirectives: true)
-        case "m", "mm", "h", "c", "cc", "cpp", "hpp", "metal":
+        case "m", "mm", "h", "hh", "c", "cc", "cpp", "cxx", "hpp", "metal", "ino", "glsl", "hlsl":
             Language(
                 keywords: words("auto bool break case catch char class const constexpr continue default delete do double else enum extern false float for goto if inline int long namespace new nil NO nullptr operator private protected public register return self short signed sizeof static struct super switch template this throw true try typedef typename union unsigned using virtual void volatile while YES"),
                 lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), hasDirectives: true)
-        case "js", "jsx", "ts", "tsx", "mjs", "cjs":
+        case "js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "vue", "svelte":
             Language(
                 keywords: words("abstract any as async await boolean break case catch class const continue debugger declare default delete do else enum export extends false finally for from function get if implements import in instanceof interface keyof let namespace new null number of private protected public readonly return set static string super switch this throw true try type typeof undefined var void while yield"),
                 lineComments: ["//"], blockComment: ("/*", "*/"), multilineQuotes: ["`"])
-        case "kt", "kts", "java", "gradle":
+        case "kt", "kts", "java", "gradle", "groovy", "scala", "cs", "dart":
             Language(
-                keywords: words("abstract as boolean break by case catch char class companion const constructor continue data default do double else enum extends false final finally float for fun if implements import in inline int interface internal is lateinit long new null object open operator out override package private protected public return sealed short static super suspend switch this throw throws true try typealias val var void when while"),
-                lineComments: ["//"], blockComment: ("/*", "*/"), multilineQuotes: ["\"\"\""])
-        case "go", "rs":
+                keywords: words("abstract as async await base bool boolean break by case catch char class companion const constructor continue data default do double else enum extends extension factory false final finally float for foreach fun get given if implements implicit import in inline int interface internal is lateinit late lazy long mixin namespace new null object open operator out override package private protected public readonly record required return sealed set short static string struct super suspend switch this throw throws true try type typealias using val var virtual void when where while with yield"),
+                lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), multilineQuotes: ["\"\"\""])
+        case "go", "rs", "zig":
             Language(
                 keywords: words("as async await break case chan const continue crate default defer dyn else enum extern false fallthrough fn for func go goto if impl import in interface let loop map match mod move mut nil package pub range ref return select self Self static struct super switch trait true type unsafe use var where while"),
                 lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), quotes: ["\""], multilineQuotes: ["`"])
-        case "py", "gd", "rb":
+        case "py", "pyi", "gd", "rb", "rake", "ex", "exs", "jl", "nim", "r":
             Language(
-                keywords: words("and as assert async await begin break case class class_name const continue def del do elif else elsif end ensure enum except export extends False false finally for from func global if import in is lambda match module nil None nonlocal not null onready or pass preload raise require rescue return self setget signal static super then tool True true try unless until var when while with yield"),
+                keywords: words("and as assert async await begin break case class class_name const continue def defmodule defp del do elif else elsif end ensure enum fn function except export extends False false finally for from func global if import in is lambda match module nil None nonlocal not null onready or pass preload raise require rescue return self setget signal static super then tool True true try unless until var when while with yield"),
                 lineComments: ["#"], docComments: ["##"], multilineQuotes: ["\"\"\"", "'''"])
-        case "sh", "zsh", "bash", "yml", "yaml", "toml", "rake", "podspec", "xcconfig":
+        case "sh", "zsh", "bash", "yml", "yaml", "toml", "podspec", "xcconfig", "fish", "mk", "ini", "env", "conf", "tf", "hcl", "properties":
             Language(
                 keywords: words("case do done elif else esac exit export false fi for function if in local return then true while"),
-                lineComments: ["#", "//"], declarationKeywords: [])
-        case "css", "scss":
-            Language(blockComment: ("/*", "*/"))
+                lineComments: ["#", "//"], declarationKeywords: ["function"])
+        case "php":
+            Language(
+                keywords: words("abstract and array as bool break callable case catch class clone const continue declare default do echo else elseif enum extends false final finally float fn for foreach function global if implements include include_once instanceof int interface match namespace new null or print private protected public readonly require require_once return static string switch throw trait true try use var void while yield"),
+                lineComments: ["//", "#"], blockComment: ("/*", "*/"))
+        case "lua", "sql", "hs", "elm":
+            Language(
+                keywords: words("and as begin break case class create data delete do drop else elseif end false for from function goto group if import in index insert instance into join let limit local module newtype nil not null of on or order primary qualified references repeat return select set table then true type until update values view where while with AND AS BEGIN BY CASE CREATE DEFAULT DELETE DISTINCT DROP ELSE END EXISTS FROM FUNCTION GROUP HAVING IF IN INDEX INNER INSERT INTO IS JOIN KEY LEFT LIKE LIMIT NOT NULL ON OR ORDER PRIMARY REFERENCES RETURNS SELECT SET TABLE THEN UNION UNIQUE UPDATE VALUES VIEW WHEN WHERE WITH"),
+                lineComments: ["--"], blockComment: ext == "lua" ? ("--[[", "]]") : ext == "sql" ? ("/*", "*/") : ("{-", "-}"))
+        case "css", "scss", "less":
+            Language(lineComments: ext == "css" ? [] : ["//"], blockComment: ("/*", "*/"))
         case "html", "xml", "plist", "storyboard", "xib", "svg", "entitlements":
             Language(blockComment: ("<!--", "-->"), quotes: ["\""])
         case "json", "strings", "xcstrings", "resolved":
             Language(keywords: ["true", "false", "null"], blockComment: ("/*", "*/"), quotes: ["\""])
-        default:
+        case "", "md", "markdown", "txt", "rst", "adoc", "log", "csv", "tsv", "lock", "patch", "diff":
             Language(quotes: [])
+        default:
+            // A language it does not know, with what most of them share.
+            Language(
+                keywords: words("abstract and as async await begin bool break case catch class const continue def default do else elseif elsif end enum export extends extern false final finally float fn for from fun func function if implements import in include inline int interface is let match mod module mut namespace new nil none not null object or override package private protected proc pub public require return self static string struct super switch then this throw trait true try type union unless until use using val var virtual void when where while with yield"),
+                lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), quotes: ["\""])
         }
     }
 }
@@ -176,6 +203,11 @@ nonisolated enum Highlighter {
                 let character = characters[index]
                 if character == " " || character == "\t" { index += 1; continue }
 
+                if let block = language.blockComment, matches(block.open, characters, index),
+                   language.lineComments.contains(where: block.open.hasPrefix) {
+                    finish(block.close, .comment, from: index, searchFrom: index + block.open.count)
+                    continue
+                }
                 if language.docComments.contains(where: { matches($0, characters, index) }) {
                     add(index, characters.count, .docComment)
                     break

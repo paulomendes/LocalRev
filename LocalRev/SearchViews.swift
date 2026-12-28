@@ -67,8 +67,7 @@ struct SearchResultsList: View {
                         ForEach(result.lines) { ResultRow(line: $0) }
                     } header: {
                         Text(result.file.name)
-                            .opensInXcode(model, path: result.file.path)
-                            .help("\(result.file.path)\n⌘-click to open in Xcode")
+                            .opensInEditor(model, path: result.file.path)
                     }
                 }
             }
