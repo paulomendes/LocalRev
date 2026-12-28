@@ -79,7 +79,8 @@ struct DefinitionTests {
     private func local(_ name: String, line: Int) throws -> Int? {
         let text = lines[line - 1] as NSString
         let end = NSMaxRange(text.range(of: name, options: .backwards))
-        let use = try #require(SymbolUse(in: FileText(lines: lines), side: .new, line: line - 1, character: end))
+        let use = try #require(SymbolUse(
+            in: FileText(lines: lines), side: .new, line: line - 1, character: end, language: .forFile("a.swift")))
         #expect(use.name == name)
         return DefinitionFinder.localDefinition(of: use, in: lines, path: "a.swift").map { $0.line + 1 }
     }
@@ -235,7 +236,7 @@ struct HighlighterTests {
         let git = Git(root: folder.path)
         func find(_ code: String, _ name: String, side: DiffSide = .new) throws -> [String] {
             let end = NSMaxRange((code as NSString).range(of: name))
-            let use = try #require(SymbolUse(in: FileText(lines: [code]), side: side, line: 0, character: end))
+            let use = try #require(SymbolUse(in: FileText(lines: [code]), side: side, line: 0, character: end, language: .forFile("a.swift")))
             return DefinitionFinder.definitions(of: use, in: [code], path: "Use.swift", git: git, base: git.baseCommit(for: .uncommitted))
                 .map { "\($0.path):\($0.place.line + 1) \($0.place.side)" }
         }
@@ -246,6 +247,15 @@ struct HighlighterTests {
         #expect(try find("x.removed()", "removed") == [])
         #expect(try find("x.removed()", "removed", side: .old) == ["Shop.swift:3 old"])
         #expect(try find("URL(a)", "URL") == [])
+        // Old code means what the change removed, and not what else has that name.
+        try shell("printf 'struct Gate {\\n    func removed() {}\\n}\\n' > Gate.swift")
+        #expect(try find("x.removed()", "removed") == ["Gate.swift:2 new"])
+        #expect(try find("x.removed()", "removed", side: .old) == ["Shop.swift:3 old"])
+    }
+
+    @Test func leavesCallsOutOfTheDeclaredFunctions() throws {
+        let symbols = SymbolIndex(declarations: "    try close(\n  assert isinstance(\n int total(\n  return scale(")
+        #expect(symbols.functions == ["total"])
     }
 
     /// For each language: the files, then uses in the form "code|name" with the expected "file:line".
@@ -262,7 +272,7 @@ struct HighlighterTests {
             let lines = try #require(sample.files[place[0]]).components(separatedBy: "\n"), line = try #require(Int(place[1])) - 1
             let end = NSMaxRange((lines[line] as NSString).range(of: "\\b\(parts[1])\\b(?!.*\\b\(parts[1])\\b)", options: .regularExpression))
             let text = FileText(lines: lines, tokens: Highlighter.highlight(lines, language: .forFile(place[0]), symbols: SymbolIndex()))
-            let symbol = try #require(SymbolUse(in: text, side: .new, line: line, character: end), "\(use)")
+            let symbol = try #require(SymbolUse(in: text, side: .new, line: line, character: end, language: .forFile(place[0])), "\(use)")
             #expect(symbol.name == parts[1])
             let found = DefinitionFinder.definitions(of: symbol, in: lines, path: place[0], git: git, base: "")
             #expect(found.map { "\($0.path):\($0.place.line + 1)" } == [expected], "\(use)")
@@ -285,8 +295,26 @@ struct HighlighterTests {
 }
 
 struct EditorTests {
-    @Test func quotesPathsForTheShellAndForLinks() {
-        #expect(Editor.shellCommand("vi +{line} {file}", path: "/a b/it's.py", line: 7) == "vi +7 '/a b/it'\\''s.py'")
+    /// What a command gets as its arguments, one per line.
+    private func arguments(_ command: String, path: String) throws -> String {
+        let process = Process(), pipe = Pipe()
+        process.executableURL = URL(filePath: "/bin/zsh")
+        process.arguments = ["-c", Editor.shellCommand("printf '%s\\n' " + command, line: 7), "zsh", path]
+        process.standardOutput = pipe
+        try process.run()
+        process.waitUntilExit()
+        return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    }
+
+    @Test func handsAnyPathToACommand() throws {
+        for path in ["/a b/it's.py", "/a/$(echo no)`echo no`.py", "/a/\"{line}\".py"] {
+            #expect(try arguments("+{line} {file}", path: path) == "+7\n\(path)\n")
+            #expect(try arguments("-g \"{file}:{line}\"", path: path) == "-g\n\(path):7\n")
+            #expect(try arguments("-g '{file}:{line}'", path: path) == "-g\n\(path):7\n")
+        }
+    }
+
+    @Test func quotesPathsForLinks() {
         #expect(Editor.link(scheme: "vscode", place: "/a b/c#d.py:7")?.absoluteString == "vscode://file/a%20b/c%23d.py:7")
     }
 }

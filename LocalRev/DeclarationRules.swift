@@ -58,6 +58,8 @@ nonisolated struct DeclarationRules {
     private static let script: Set = ["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "vue", "svelte"]
     /// Languages that write a type before a name.
     private static let typed: Set = c.union(["java", "groovy", "cs", "dart", "php", "glsl", "hlsl", "proto"])
+    static func writesTypeFirst(_ fileExtension: String) -> Bool { typed.contains(fileExtension.lowercased()) }
+
     private static let assigned: Set = [
         "py", "pyi", "gd", "rb", "rake", "lua", "php", "sh", "bash", "zsh", "r", "jl", "ex", "exs", "pl", "nim", "mk", "tf", "toml",
     ]
@@ -177,7 +179,8 @@ nonisolated struct DeclarationRules {
         add(.function, #"^\s*[-+]\s*\([^)]*\)\s*(\#(n))\b"#)
         variables = [
             #"\b(?:let|var)\s+(\#(n))\b"#,
-            #"\b(?:let|var)\s*\([^)=]*\b(\#(n))\b[^)=]*\)"#,
+            // Also "let .busy(count, total)".
+            #"\b(?:let|var)\s*(?:\s[\w.]+)?\([^)=]*\b(\#(n))\b[^)=]*\)"#,
             #"\b(?:let|var)\s[^(]*,\s*(\#(n))\s*(?::[^=]*)?=(?!=)"#,
         ]
         blocks = [

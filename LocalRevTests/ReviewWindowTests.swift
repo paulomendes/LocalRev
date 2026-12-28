@@ -75,7 +75,8 @@ final class KeyWindow: NSWindow {
 
         // ⌘-click goes to a definition in another file, and back.
         try "let a = 1\nfunc outside() {}\n".write(to: folder.appending(path: "b.swift"), atomically: true, encoding: .utf8)
-        let use = try #require(SymbolUse(in: FileText(lines: ["outside()"]), side: .new, line: 0, character: 2))
+        let use = try #require(SymbolUse(
+            in: FileText(lines: ["outside()"]), side: .new, line: 0, character: 2, language: .forFile("a.swift")))
         await waitUntil { model.files.count == 2 }
         let definitions = await model.definitions(of: use)
         #expect(definitions.map(\.path) == ["b.swift"])
@@ -152,5 +153,63 @@ final class KeyWindow: NSWindow {
         #expect(press([.command, .shift], in: window))
         await waitUntil { model.drafts.isEmpty }
         #expect(store.claimBatches().flatMap(\.items).map(\.text) == ["And this?"])
+    }
+
+    @Test func keepsAVisitedFileThroughRefreshesAndDrafts() async throws {
+        let folder = URL.temporaryDirectory.appending(path: "LocalRevVisit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let process = Process()
+        process.executableURL = URL(filePath: "/bin/sh")
+        process.arguments = ["-ec", """
+        cd '\(folder.path)'; git init -q -b main
+        printf 'func stays() {}\\n' > Outside.swift; printf 'gone()\\n' > Use.swift
+        printf 'func gone() {}\\nlet a = 1\\nlet b = 2\\nlet c = 3\\nlet d = 4\\n' > Before.swift
+        git add .; git -c user.name=t -c user.email=t@example.com commit -qm one
+        git mv Before.swift After.swift; sed -i '' 1d After.swift; echo 'stays()' > Use.swift
+        """]
+        try process.run()
+        process.waitUntilExit()
+        let root = try #require(Git.root(of: folder.path))
+        let model = ReviewModel(root: root)
+        defer { try? FileManager.default.removeItem(at: ReviewStore(root: root).directory) }
+        func use(_ code: String, _ side: DiffSide) throws -> SymbolUse {
+            try #require(SymbolUse(in: FileText(lines: [code]), side: side, line: 0, character: 2, language: .forFile("a.swift")))
+        }
+        model.refresh()
+        await waitUntil { model.diff != nil }
+        model.selectedPath = "Use.swift"
+        await waitUntil { model.diff?.file.path == "Use.swift" }
+
+        // The old commit has the definition under the file's old name.
+        let gone = try use("gone()", .old), old = await model.definitions(of: gone)
+        #expect(old.map(\.path) == ["After.swift"])
+        #expect(old.map(\.place.side) == [.old])
+
+        // A refresh that began before the visit must not end it, nor one that began during it bring the file back.
+        let stays = try use("stays()", .new)
+        let outside = try #require(await model.definitions(of: stays).first)
+        for delay in [0, 20, 60] {
+            model.refresh()
+            try await Task.sleep(for: .milliseconds(delay))
+            model.go(to: outside, from: stays)
+            try await Task.sleep(for: .milliseconds(600))
+            #expect(model.diff?.file.path == "Outside.swift")
+            model.refresh()
+            try await Task.sleep(for: .milliseconds(delay))
+            model.goBack()
+            try await Task.sleep(for: .milliseconds(600))
+            #expect(model.files.map(\.path).sorted() == ["After.swift", "Use.swift"])
+        }
+
+        model.go(to: outside, from: stays)
+        await waitUntil { model.diff?.file.path == "Outside.swift" }
+        model.startDraft(side: .new, line: 1)
+        try #require(model.drafts.first).text = "Why?"
+        model.goBack()
+        #expect(model.files.contains { $0.path == "Outside.swift" })
+        model.refresh()
+        try await Task.sleep(for: .milliseconds(600))
+        #expect(model.files.contains { $0.path == "Outside.swift" })
     }
 }

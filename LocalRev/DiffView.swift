@@ -586,7 +586,8 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
     private func symbol(at point: CGPoint) -> SymbolUse? {
         guard let diff, let side = side(at: point), let line = diffLayout.side(side).line(at: point.y + offset(side)),
               let position = position(at: point, on: side),
-              let symbol = SymbolUse(in: diff.text(side), side: side, line: line, character: position.character),
+              let symbol = SymbolUse(
+                  in: diff.text(side), side: side, line: line, character: position.character, language: .forFile(diff.file.name)),
               frame(of: symbol.place).insetBy(dx: -1, dy: 0).contains(point) else { return nil }
         return symbol
     }
@@ -638,6 +639,7 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
             item.representedObject = { [model] in model.go(to: definition, from: symbol) }
             menu.addItem(item)
         }
+        if definitions.count > 30 { menu.addItem(withTitle: "and \(definitions.count - 30) more", action: nil, keyEquivalent: "") }
         let frame = frame(of: symbol.place)
         menu.popUp(positioning: nil, at: CGPoint(x: frame.minX, y: frame.maxY + 4), in: self)
     }

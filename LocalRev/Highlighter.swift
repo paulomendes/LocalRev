@@ -30,7 +30,8 @@ nonisolated struct SymbolIndex: Sendable {
     private static let functionKeywords: Set = ["func", "def", "defp", "function", "fn", "fun", "sub"]
     private static let variableKeywords: Set = ["var", "let", "case", "val", "const", "static"]
     /// What a line may start with that looks like "type name(", but calls the function.
-    private static let statementKeywords: Set = ["return", "else", "new", "throw", "await", "yield", "delete", "case", "in", "not", "and", "or", "if", "while"]
+    private static let statementKeywords: Set = ["return", "else", "new", "throw", "await", "yield", "delete", "case", "in", "not", "and", "or", "if", "while",
+                                                 "try", "guard", "defer", "assert", "raise", "go", "del", "for", "switch", "do", "echo", "print", "using"]
     static let keywords = (typeKeywords.union(functionKeywords).union(variableKeywords)).sorted()
 
     init() {}
@@ -72,6 +73,41 @@ nonisolated struct Language: Sendable {
                                       "union", "record", "module", "namespace", "mixin", "class_name", "defmodule", "impl", "object"]
     var declarationKeywords: Set<String> = ["func", "var", "let", "case", "def", "defp", "function", "fn", "fun", "sub", "val", "const"]
 
+    /// What starts code inside a string, like "${".
+    var interpolations: [String] = []
+    /// Whether "$name" in a string is a variable.
+    var interpolatesNames = false
+    var interpolatingQuotes: Set<Character> = ["\""]
+    /// What must come before the quote, like the f of Python.
+    var interpolationPrefixes = ""
+
+    /// Words that are only keywords in some places, and names in others.
+    static let contextualKeywords = words("abstract actor any async base boolean borrowing consuming convenience data declare dynamic event export extension factory final from get given global hide implicit indirect infix init inner isolated lazy library macro match module namespace number object of on open operator optional out override package params part partial postfix prefix proc readonly record ref require required sealed sending set show signal some string symbol sync test type using value weak when")
+
+    /// Whether a name in a string is code.
+    /// - Parameters:
+    ///   - word: the range of the name.
+    ///   - string: the part of the string in this line, with its quotes.
+    func isInterpolated(_ word: NSRange, inString string: NSRange, of line: String) -> Bool {
+        guard word.location > string.location else { return false }
+        let line = line as NSString
+        // Without a quote at the start, the string began in an earlier line.
+        if let first = line.substring(with: string).first, quotes.contains(first) || multilineQuotes.contains(where: { $0.first == first }) {
+            guard interpolatingQuotes.contains(first) else { return false }
+            if !interpolationPrefixes.isEmpty {
+                let before = line.substring(to: string.location).suffix(2)
+                guard before.contains(where: interpolationPrefixes.contains) else { return false }
+            }
+        }
+        let before = line.substring(with: NSRange(location: string.location, length: word.location - string.location))
+        if interpolatesNames, before.hasSuffix("$"), !before.hasSuffix("\\$") { return true }
+        return interpolations.contains { opening in
+            guard let start = before.range(of: opening, options: .backwards), let open = opening.last(where: "({".contains) else { return false }
+            let close: Character = open == "(" ? ")" : "}"
+            return before[start.upperBound...].reduce(1) { $0 + ($1 == open ? 1 : $1 == close ? -1 : 0) } > 0
+        }
+    }
+
     private static func words(_ text: String) -> Set<String> { Set(text.split(separator: " ").map(String.init)) }
 
     static func forFile(_ name: String) -> Language {
@@ -83,39 +119,116 @@ nonisolated struct Language: Sendable {
             Language(
                 keywords: words("actor any as associatedtype async await borrowing break case catch class consuming continue convenience default defer deinit didSet do dynamic else enum extension fallthrough false fileprivate final for func get guard if import in indirect infix init inout internal is isolated lazy let mutating nil nonisolated nonmutating open operator optional override package postfix precedencegroup prefix private protocol public repeat required rethrows return self Self sending set some static struct subscript super switch throw throws true try typealias unowned var weak where while willSet"),
                 lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), quotes: ["\""],
-                multilineQuotes: ["\"\"\""], hasDirectives: true)
-        case "m", "mm", "h", "hh", "c", "cc", "cpp", "cxx", "hpp", "metal", "ino", "glsl", "hlsl":
+                multilineQuotes: ["\"\"\""], hasDirectives: true, interpolations: ["\\("])
+        case "c":
+            Language(
+                keywords: words("auto bool break case char const continue default do double else enum extern false float for goto if inline int long NULL register restrict return short signed sizeof static struct switch true typedef union unsigned void volatile while"),
+                lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), hasDirectives: true)
+        case "m", "mm", "h", "hh", "cc", "cpp", "cxx", "hpp", "metal", "ino", "glsl", "hlsl":
             Language(
                 keywords: words("auto bool break case catch char class const constexpr continue default delete do double else enum extern false float for goto if inline int long namespace new nil NO nullptr operator private protected public register return self short signed sizeof static struct super switch template this throw true try typedef typename union unsigned using virtual void volatile while YES"),
                 lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), hasDirectives: true)
         case "js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "vue", "svelte":
             Language(
                 keywords: words("abstract any as async await boolean break case catch class const continue debugger declare default delete do else enum export extends false finally for from function get if implements import in instanceof interface keyof let namespace new null number of private protected public readonly return set static string super switch this throw true try type typeof undefined var void while yield"),
-                lineComments: ["//"], blockComment: ("/*", "*/"), multilineQuotes: ["`"])
-        case "kt", "kts", "java", "gradle", "groovy", "scala", "cs", "dart":
+                lineComments: ["//"], blockComment: ("/*", "*/"), multilineQuotes: ["`"],
+                interpolations: ["${"], interpolatingQuotes: ["`"])
+        case "java":
             Language(
-                keywords: words("abstract as async await base bool boolean break by case catch char class companion const constructor continue data default do double else enum extends extension factory false final finally float for foreach fun get given if implements implicit import in inline int interface internal is lateinit late lazy long mixin namespace new null object open operator out override package private protected public readonly record required return sealed set short static string struct super suspend switch this throw throws true try type typealias using val var virtual void when where while with yield"),
+                keywords: words("abstract assert boolean break byte case catch char class const continue default do double else enum extends false final finally float for goto if implements import instanceof int interface long native new null package private protected public return short static super switch synchronized this throw throws transient true try var void volatile while record sealed yield"),
                 lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), multilineQuotes: ["\"\"\""])
-        case "go", "rs", "zig":
+        case "groovy", "gradle":
             Language(
-                keywords: words("as async await break case chan const continue crate default defer dyn else enum extern false fallthrough fn for func go goto if impl import in interface let loop map match mod move mut nil package pub range ref return select self Self static struct super switch trait true type unsafe use var where while"),
-                lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), quotes: ["\""], multilineQuotes: ["`"])
-        case "py", "pyi", "gd", "rb", "rake", "ex", "exs", "jl", "nim", "r":
+                keywords: words("abstract assert boolean break byte case catch char class const continue default do double else enum extends false final finally float for goto if implements import instanceof int interface long native new null package private protected public return short static super switch synchronized this throw throws transient true try var void volatile while as def in trait"),
+                lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), multilineQuotes: ["\"\"\""],
+                interpolations: ["${"], interpolatesNames: true)
+        case "kt", "kts":
             Language(
-                keywords: words("and as assert async await begin break case class class_name const continue def defmodule defp del do elif else elsif end ensure enum fn function except export extends False false finally for from func global if import in is lambda match module nil None nonlocal not null onready or pass preload raise require rescue return self setget signal static super then tool True true try unless until var when while with yield"),
+                keywords: words("abstract as break by catch class companion const constructor continue data do else enum false final finally for fun get if import in infix init inline inner interface internal is lateinit null object open operator out override package private protected public reified return sealed set super suspend this throw true try typealias val var vararg when where while"),
+                lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), multilineQuotes: ["\"\"\""],
+                interpolations: ["${"], interpolatesNames: true)
+        case "scala":
+            Language(
+                keywords: words("abstract case catch class def do else enum extends extension false final finally for given if implicit import lazy match new null object override package private protected return sealed super this throw trait true try type using val var while with yield"),
+                lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), multilineQuotes: ["\"\"\""],
+                interpolations: ["${"], interpolatesNames: true)
+        case "cs":
+            Language(
+                keywords: words("abstract as async await base bool break byte case catch char class const continue decimal default delegate do double else enum event explicit extern false finally fixed float for foreach get goto if implicit in init int interface internal is lock long namespace new null object operator out override params partial private protected public readonly record ref required return sealed set short sizeof static string struct switch this throw true try typeof uint ulong unsafe using var virtual void volatile when where while with yield"),
+                lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), hasDirectives: true,
+                interpolations: ["{"], interpolationPrefixes: "$")
+        case "dart":
+            Language(
+                keywords: words("abstract as assert async await base bool break case catch class const continue default do double dynamic else enum export extends extension external factory false final finally for get hide if implements import in int interface is late library mixin new null on operator part required rethrow return sealed set show static super switch sync this throw true try typedef var void when while with yield"),
+                lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), multilineQuotes: ["\"\"\"", "'''"],
+                interpolations: ["${"], interpolatesNames: true, interpolatingQuotes: ["\"", "'"])
+        case "go":
+            Language(
+                keywords: words("break case chan const continue default defer else fallthrough false for func go goto if import interface iota map nil package range return select struct switch true type var"),
+                lineComments: ["//"], blockComment: ("/*", "*/"), quotes: ["\""], multilineQuotes: ["`"])
+        case "rs":
+            Language(
+                keywords: words("as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while"),
+                lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), quotes: ["\""],
+                interpolations: ["{"])
+        case "zig":
+            Language(
+                keywords: words("and break catch comptime const continue defer else enum errdefer error export extern false fn for if inline null or orelse packed pub return struct switch test true try undefined union unreachable var void while"),
+                lineComments: ["//"], docComments: ["///"], quotes: ["\""])
+        case "py", "pyi":
+            Language(
+                keywords: words("False None True and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return self try type while with yield"),
+                lineComments: ["#"], docComments: ["##"], multilineQuotes: ["\"\"\"", "'''"],
+                interpolations: ["{"], interpolatingQuotes: ["\"", "'"], interpolationPrefixes: "fF")
+        case "gd":
+            Language(
+                keywords: words("and as assert await break class class_name const continue elif else enum extends false for func if in is match not null or pass preload return self signal static super true var void when while"),
                 lineComments: ["#"], docComments: ["##"], multilineQuotes: ["\"\"\"", "'''"])
-        case "sh", "zsh", "bash", "yml", "yaml", "toml", "podspec", "xcconfig", "fish", "mk", "ini", "env", "conf", "tf", "hcl", "properties":
+        case "rb", "rake", "podspec":
+            Language(
+                keywords: words("alias and begin break case class def do else elsif end ensure false for if in module next nil not or raise redo require rescue retry return self super then true undef unless until when while yield"),
+                lineComments: ["#"],
+                interpolations: ["#{"])
+        case "ex", "exs":
+            Language(
+                keywords: words("after and case catch cond def defimpl defmacro defmodule defp defprotocol defstruct do else end false fn for if import in nil not or quote raise receive require rescue true try unless unquote use when with"),
+                lineComments: ["#"], multilineQuotes: ["\"\"\""],
+                interpolations: ["#{"])
+        case "jl":
+            Language(
+                keywords: words("abstract begin break catch const continue do else elseif end export false finally for function global if import in let local macro module mutable nothing quote return struct true try type using where while"),
+                lineComments: ["#"], blockComment: ("#=", "=#"), multilineQuotes: ["\"\"\""],
+                interpolations: ["$("], interpolatesNames: true)
+        case "nim":
+            Language(
+                keywords: words("and as block break case const continue converter defer discard distinct do elif else end enum except export false finally for from func if import in include is iterator let macro method mixin nil not object of or proc ptr raise ref return static template true try tuple type using var when while yield"),
+                lineComments: ["#"], docComments: ["##"], multilineQuotes: ["\"\"\"", "'''"])
+        case "r":
+            Language(
+                keywords: words("FALSE NA NULL TRUE break else for function if in next repeat return while"),
+                lineComments: ["#"])
+        case "sh", "zsh", "bash", "yml", "yaml", "toml", "xcconfig", "fish", "mk", "ini", "env", "conf", "tf", "hcl", "properties":
             Language(
                 keywords: words("case do done elif else esac exit export false fi for function if in local return then true while"),
-                lineComments: ["#", "//"], declarationKeywords: ["function"])
+                lineComments: ["#", "//"], declarationKeywords: ["function"],
+                interpolations: ["${", "$("], interpolatesNames: true)
         case "php":
             Language(
                 keywords: words("abstract and array as bool break callable case catch class clone const continue declare default do echo else elseif enum extends false final finally float fn for foreach function global if implements include include_once instanceof int interface match namespace new null or print private protected public readonly require require_once return static string switch throw trait true try use var void while yield"),
-                lineComments: ["//", "#"], blockComment: ("/*", "*/"))
-        case "lua", "sql", "hs", "elm":
+                lineComments: ["//", "#"], blockComment: ("/*", "*/"),
+                interpolations: ["{$", "${"], interpolatesNames: true)
+        case "lua":
             Language(
-                keywords: words("and as begin break case class create data delete do drop else elseif end false for from function goto group if import in index insert instance into join let limit local module newtype nil not null of on or order primary qualified references repeat return select set table then true type until update values view where while with AND AS BEGIN BY CASE CREATE DEFAULT DELETE DISTINCT DROP ELSE END EXISTS FROM FUNCTION GROUP HAVING IF IN INDEX INNER INSERT INTO IS JOIN KEY LEFT LIKE LIMIT NOT NULL ON OR ORDER PRIMARY REFERENCES RETURNS SELECT SET TABLE THEN UNION UNIQUE UPDATE VALUES VIEW WHEN WHERE WITH"),
-                lineComments: ["--"], blockComment: ext == "lua" ? ("--[[", "]]") : ext == "sql" ? ("/*", "*/") : ("{-", "-}"))
+                keywords: words("and break do else elseif end false for function goto if in local nil not or repeat return then true until while"),
+                lineComments: ["--"], blockComment: ("--[[", "]]"))
+        case "sql":
+            Language(
+                keywords: words("and as begin by case create default delete distinct drop else end exists from function group having if in index inner insert into is join key left like limit not null on or order primary references returns select set table then union unique update values view when where with AND AS BEGIN BY CASE CREATE DEFAULT DELETE DISTINCT DROP ELSE END EXISTS FROM FUNCTION GROUP HAVING IF IN INDEX INNER INSERT INTO IS JOIN KEY LEFT LIKE LIMIT NOT NULL ON OR ORDER PRIMARY REFERENCES RETURNS SELECT SET TABLE THEN UNION UNIQUE UPDATE VALUES VIEW WHEN WHERE WITH"),
+                lineComments: ["--"], blockComment: ("/*", "*/"))
+        case "hs", "elm":
+            Language(
+                keywords: words("case class data deriving do else if import in infix infixl infixr instance let module newtype of then type where"),
+                lineComments: ["--"], blockComment: ("{-", "-}"))
         case "css", "scss", "less":
             Language(lineComments: ext == "css" ? [] : ["//"], blockComment: ("/*", "*/"))
         case "html", "xml", "plist", "storyboard", "xib", "svg", "entitlements":
@@ -128,7 +241,8 @@ nonisolated struct Language: Sendable {
             // A language it does not know, with what most of them share.
             Language(
                 keywords: words("abstract and as async await begin bool break case catch class const continue def default do else elseif elsif end enum export extends extern false final finally float fn for from fun func function if implements import in include inline int interface is let match mod module mut namespace new nil none not null object or override package private protected proc pub public require return self static string struct super switch then this throw trait true try type union unless until use using val var virtual void when where while with yield"),
-                lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), quotes: ["\""])
+                lineComments: ["//"], docComments: ["///"], blockComment: ("/*", "*/"), quotes: ["\""],
+                interpolations: ["${", "#{", "\\("], interpolatesNames: true)
         }
     }
 }

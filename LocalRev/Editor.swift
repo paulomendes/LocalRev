@@ -37,7 +37,7 @@ struct Editor: Identifiable, Hashable {
         if choice == command {
             let template = UserDefaults.standard.string(forKey: Preferences.editorCommand) ?? ""
             // Through a login shell, so that commands are found where the user's own terminal finds them.
-            run(URL(filePath: "/bin/zsh"), ["-lc", shellCommand(template, path: path, line: line)], in: folder)
+            run(URL(filePath: "/bin/zsh"), ["-lc", shellCommand(template, line: line), "zsh", path], in: folder)
         } else if let editor = chosen(choice) {
             editor.open(path, line: line)
         } else if !NSWorkspace.shared.open(URL(filePath: path)) {
@@ -45,10 +45,27 @@ struct Editor: Identifiable, Hashable {
         }
     }
 
-    static func shellCommand(_ template: String, path: String, line: Int?) -> String {
-        // The line first, because a path may contain "{line}".
-        template.replacingOccurrences(of: "{line}", with: String(line ?? 1))
-            .replacingOccurrences(of: "{file}", with: "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'")
+    /// Turns the user's command into one for a shell that gets the path as its first argument.
+    /// The path stays out of the command itself, because a file name can hold anything, even other commands.
+    static func shellCommand(_ template: String, line: Int?) -> String {
+        var result = "", quote: Character?
+        var rest = template.replacingOccurrences(of: "{line}", with: String(line ?? 1))[...]
+        while let character = rest.first {
+            if rest.hasPrefix("{file}") {
+                result += quote == "\"" ? "${1}" : quote == "'" ? "'\"${1}\"'" : "\"${1}\""
+                rest = rest.dropFirst(6)
+                continue
+            }
+            if character == "\\", quote != "'" {
+                result += rest.prefix(2)
+                rest = rest.dropFirst(2)
+                continue
+            }
+            if character == quote { quote = nil } else if quote == nil, character == "\"" || character == "'" { quote = character }
+            result.append(character)
+            rest = rest.dropFirst()
+        }
+        return result
     }
 
     /// The kind of editor is told by what is inside the app, so that forks and other editions work too.

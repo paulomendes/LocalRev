@@ -10,6 +10,80 @@ struct LanguageSample: CustomTestStringConvertible {
     var testDescription: String { language }
 
     static let all = [
+        LanguageSample(language: "Swift", files: ["Shop.swift": #"""
+        struct Shop {
+            func total(_ state: State) {
+                guard let first = items.first(where: {
+                          $0.isOpen
+                      }),
+                      let second = first.next else { return }
+                print(first, second)
+                guard
+                    let third = second.next
+                else { return }
+                if let fourth = third.next,
+                   let fifth = fourth.next {
+                    print("\(fifth) of \(open(third))")
+                }
+                switch state {
+                case let .busy(count, sum):
+                    print(count + sum)
+                case .idle(let one):
+                    print(one)
+                }
+                print(fifth)
+            }
+            func open(_ data: Int) -> Int { data }
+        }
+        """#, "Other.swift": """
+        struct Other {
+            let second = 1, fifth = 2
+        }
+        """], uses: [
+            ("Shop.swift:7|first", "Shop.swift:3"), ("Shop.swift:7|second", "Shop.swift:6"),
+            ("Shop.swift:13|third", "Shop.swift:9"), ("Shop.swift:13|fifth", "Shop.swift:12"),
+            ("Shop.swift:13|open", "Shop.swift:23"), ("Shop.swift:17|sum", "Shop.swift:16"),
+            ("Shop.swift:17|count", "Shop.swift:16"), ("Shop.swift:19|one", "Shop.swift:18"),
+        ]),
+        LanguageSample(language: "React", files: ["Card.tsx": """
+        /**
+         * Wraps the class Shop for the page.
+         */
+        export class Shop {}
+        export function Card(props: Props) {
+          const {
+            size,
+            color: tint,
+            ...rest
+          } = props;
+          const shop = new Shop();
+          return draw(`${size}px ${shop.name(tint)}`, rest);
+        }
+        """], uses: [
+            ("Card.tsx:11|Shop", "Card.tsx:4"), ("Card.tsx:12|size", "Card.tsx:7"), ("Card.tsx:12|tint", "Card.tsx:8"),
+            ("Card.tsx:12|rest", "Card.tsx:9"), ("Card.tsx:12|shop", "Card.tsx:11"),
+        ]),
+        LanguageSample(language: "Names that are keywords elsewhere", files: ["A.java": """
+        class A {
+            int size(int data, int record) {
+                return data.count + record;
+            }
+        }
+        """, "a.go": """
+        func size(ref int, match int) int {
+        \treturn ref + match
+        }
+        """, "a.py": """
+        def size(end, module):
+            \"""The def end of all.\"""
+            return f"{end}px" + module
+        """, "a.sh": """
+        LIMIT=1
+        echo "$LIMIT of ${LIMIT}"
+        """], uses: [
+            ("A.java:3|data", "A.java:2"), ("A.java:3|record", "A.java:2"), ("a.go:2|ref", "a.go:1"), ("a.go:2|match", "a.go:1"),
+            ("a.py:3|end", "a.py:1"), ("a.py:3|module", "a.py:1"), ("a.sh:2|LIMIT", "a.sh:1"),
+        ]),
         LanguageSample(language: "TypeScript", files: ["shop.ts": """
         export interface Item {
           price: number;

@@ -136,11 +136,15 @@ nonisolated struct Git: Sendable {
         let extensions = Set(paths.map { ($0 as NSString).pathExtension }).filter { !$0.isEmpty }
         guard !extensions.isEmpty else { return SymbolIndex() }
         let pattern = "(^|[^A-Za-z0-9_])(\(SymbolIndex.keywords.joined(separator: "|"))) +[A-Za-z_][A-Za-z0-9_]*"
-        // The second one is for languages that write a type before the name of a function, and no keyword.
-        let typed = "^[A-Za-z_ \t][A-Za-z0-9_<>,:*&? \t]*[ *&:][A-Za-z_][A-Za-z0-9_]*\\("
-        let data = Self.run(
-            ["grep", "-hoIE", "--untracked", "-e", pattern, "-e", typed, "--"] + extensions.sorted().map { "*.\($0)" }, in: root)
-        return SymbolIndex(declarations: data.map { String(decoding: $0, as: UTF8.self) } ?? "")
+        var output = Self.run(
+            ["grep", "-hoIE", "--untracked", pattern, "--"] + extensions.sorted().map { "*.\($0)" }, in: root) ?? Data()
+        // Functions of languages that have no keyword for them.
+        let typed = extensions.filter(DeclarationRules.writesTypeFirst)
+        if !typed.isEmpty {
+            let pattern = "^[A-Za-z_ \t][A-Za-z0-9_<>,:*&? \t]*[ *&:][A-Za-z_][A-Za-z0-9_]*\\("
+            output += Self.run(["grep", "-hoIE", "--untracked", pattern, "--"] + typed.sorted().map { "*.\($0)" }, in: root) ?? Data()
+        }
+        return SymbolIndex(declarations: String(decoding: output, as: UTF8.self))
     }
 
     /// Finds the lines with a word, in the working copy or in a commit. Line numbers are 0-based.

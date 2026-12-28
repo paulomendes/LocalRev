@@ -147,22 +147,22 @@ final class ReviewModel {
 
     private func reload() async {
         let git = git, chosen = scopeWasChosen ? scope : nil
-        let commented = Set(review.comments.map(\.path) + [visitedPath].compactMap(\.self))
         let result = await Task.detached(priority: .userInitiated) {
             let bases = git.baseBranches()
             let scopes = [.uncommitted, .lastCommit] + bases.map { ReviewScope.branch(base: $0.name) }
             // The usual question before a pull request is what the whole branch changes.
             let scope = chosen ?? bases.first { $0.commitsAhead > 0 }.map { .branch(base: $0.name) } ?? .uncommitted
             let base = git.baseCommit(for: scope)
-            var files = git.changedFiles(since: base)
-            let missing = commented.subtracting(files.map(\.path)).filter { git.workingText($0) != nil }
-            files += missing.sorted().map { ChangedFile(path: $0, oldPath: $0, status: .unchanged) }
-            return (git.branchName(), scopes, scope, base, files)
+            return (git.branchName(), scopes, scope, base, git.changedFiles(since: base))
         }.value
 
         (branch, scopes, scope) = (result.0, result.1, result.2)
         base = result.3
-        if files != result.4 { files = result.4 }
+        // Only now, because the user may have opened or left a file outside the change meanwhile.
+        let others = Set(review.comments.map(\.path) + drafts.filter { !$0.isEmpty }.map(\.path) + [visitedPath].compactMap(\.self))
+            .subtracting(result.4.map(\.path)).filter(isOnDisk)
+        let listed = result.4 + others.sorted().map { ChangedFile(path: $0, oldPath: $0, status: .unchanged) }
+        if files != listed { files = listed }
         isLoading = false
         search.changedFilesChanged()
 
@@ -378,9 +378,17 @@ final class ReviewModel {
         let lines = diff.text(symbol.place.side).lines, git = git, base = base
         // The old text of a renamed file is still the same file here.
         let path = diff.file.path
-        return await Task.detached(priority: .userInitiated) {
+        let found = await Task.detached(priority: .userInitiated) {
             DefinitionFinder.definitions(of: symbol, in: lines, path: path, git: git, base: base)
         }.value
+        // The old commit knows renamed files by their old names.
+        return found.map { definition in
+            guard definition.place.side == .old,
+                  let file = files.first(where: { $0.oldPath == definition.path && $0.status != .added }) else { return definition }
+            var definition = definition
+            definition.path = file.path
+            return definition
+        }
     }
 
     func go(to definition: Definition, from symbol: SymbolUse) {
@@ -415,7 +423,8 @@ final class ReviewModel {
     private func leaveVisitedFile() {
         guard let path = visitedPath else { return }
         visitedPath = nil
-        if comments(in: path).isEmpty { files.removeAll { $0.path == path && $0.status == .unchanged } }
+        let hasDraft = drafts.contains { $0.path == path && !$0.isEmpty }
+        if comments(in: path).isEmpty, !hasDraft { files.removeAll { $0.path == path && $0.status == .unchanged } }
     }
 
     // MARK: Editing

@@ -11,16 +11,25 @@ nonisolated struct SymbolUse: Sendable {
     var isCall: Bool
 
     /// - Parameter character: where the pointer is, in UTF-16 units. The name may also end there.
-    init?(in text: FileText, side: DiffSide, line: Int, character: Int) {
+    init?(in text: FileText, side: DiffSide, line: Int, character: Int, language: Language) {
         guard text.lines.indices.contains(line),
               let word = Self.words.matches(in: text.lines[line], range: text.lines[line].fullRange)
-                  .first(where: { $0.range.location <= character && character <= NSMaxRange($0.range) })?.range,
-              !(text.tokens.indices.contains(line) && text.tokens[line].contains {
-                  NSIntersectionRange($0.range, word).length > 0
-                      && [.keyword, .string, .character, .number, .comment, .docComment, .preprocessor].contains($0.token)
-              }) else { return nil }
+                  .first(where: { $0.range.location <= character && character <= NSMaxRange($0.range) })?.range
+        else { return nil }
         let string = text.lines[line] as NSString
         name = string.substring(with: word)
+        let token = text.tokens.indices.contains(line)
+            ? text.tokens[line].first { NSIntersectionRange($0.range, word).length > 0 } : nil
+        switch token?.token {
+        case .character, .number, .comment, .docComment, .preprocessor: return nil
+        case .string:
+            guard language.isInterpolated(word, inString: token!.range, of: text.lines[line]) else { return nil }
+        case .keyword:
+            // "open(" and "data.count" use a name. "open class" and "get {" do not.
+            guard Language.contextualKeywords.contains(name),
+                  string.substring(from: NSMaxRange(word)).firstRange(#"^\s+[\p{L}_"'{]"#) == nil else { return nil }
+        default: break
+        }
         place = TextPlace(side: side, line: line, range: word)
         let before = string.substring(to: word.location), after = string.substring(from: NSMaxRange(word))
         isMember = before.firstRange(#"(?:(?<!\.)\.|->|::)$"#) != nil
@@ -49,9 +58,9 @@ nonisolated enum DefinitionFinder {
     static func definitions(of use: SymbolUse, in lines: [String], path: String, git: Git, base: String) -> [Definition] {
         if !use.isMember, let place = localDefinition(of: use, in: lines, path: path) { return [Definition(path: path, place: place)] }
 
-        // What the change removed is only in the old commit.
-        var found = members(named: use.name, like: path, git: git, commit: nil)
-        if found.isEmpty, use.place.side == .old { found = members(named: use.name, like: path, git: git, commit: base) }
+        // Old code uses the definitions of its time, which the change may have removed.
+        var found = use.place.side == .old ? members(named: use.name, like: path, git: git, commit: base) : []
+        if found.isEmpty { found = members(named: use.name, like: path, git: git, commit: nil) }
 
         let expected: [DeclarationRules.Kind] = if use.name.first?.isUppercase == true { [.type] }
             else if use.isCall { [.function, .enumCase] } else { [.variable, .enumCase] }
@@ -89,8 +98,10 @@ nonisolated enum DefinitionFinder {
     }
 
     private static func members(named name: String, like path: String, git: Git, commit: String?) -> [Member] {
-        var texts: [String: [String]] = [:], rules: [String: DeclarationRules] = [:]
+        var texts: [String: FileText] = [:], rules: [String: DeclarationRules] = [:]
         var assigned: Set<[String]> = []
+        // Every other file is the same in the working copy, which is much faster to read than a commit.
+        let changed = commit.map { Set(git.changedFiles(since: $0).map(\.oldPath)) } ?? []
         return git.lines(withWord: name, inFilesLike: path, commit: commit).prefix(5000).compactMap { hit in
             // Generated files can have lines of megabytes.
             guard hit.text.utf8.count < 1000 else { return nil }
@@ -100,10 +111,16 @@ nonisolated enum DefinitionFinder {
             let candidates = fileRules.members.compactMap { rule in hit.text.firstRange(rule.pattern).map { (rule, $0) } }
             guard !candidates.isEmpty else { return nil }
 
-            let tokens = Highlighter.highlight([hit.text], language: .forFile(hit.path), symbols: SymbolIndex())[0]
-            let lines = texts[hit.path] ?? (commit.map { git.text(of: hit.path, at: $0) } ?? git.workingText(hit.path)) ?? []
-            texts[hit.path] = lines
+            var text = texts[hit.path]
+                ?? FileText(lines: (changed.contains(hit.path) ? git.text(of: hit.path, at: commit ?? "") : git.workingText(hit.path)) ?? [])
+            // The whole file, because a comment or a string may start on an earlier line.
+            if text.tokens.isEmpty {
+                text.tokens = Highlighter.highlight(text.lines, language: .forFile(hit.path), symbols: SymbolIndex())
+            }
+            texts[hit.path] = text
+            let lines = text.lines
             guard lines.indices.contains(hit.line) else { return nil }
+            let tokens = text.tokens[hit.line]
             let header = header(around: hit.line, in: lines).map { lines[$0] }
             guard let (rule, range) = candidates.first(where: { rule, range in
                 !tokens.contains {
@@ -206,7 +223,7 @@ nonisolated enum DefinitionFinder {
             guard !text.isEmpty, !text.hasPrefix("//"), line.utf8.count < 1000 else { continue }
             var patterns: [String] = []
             if let end = signatureIndent, own > end {
-                patterns = rules.parameterLines
+                patterns = rules.parameterLines + rules.variables
             } else {
                 let isAround = own < indent
                 signatureIndent = nil
@@ -225,9 +242,49 @@ nonisolated enum DefinitionFinder {
                     indent = own + 1
                 }
             }
+            if !patterns.isEmpty, signatureIndent == nil || own <= signatureIndent!,
+               let place = continuation(of: index, declares: use, in: lines, rules: rules) { return place }
             for range in patterns.compactMap(line.firstRange) {
                 if index == use.place.line, range != use.place.range, !isInScope(use.place.range, after: range, in: line) { continue }
                 return TextPlace(side: use.place.side, line: index, range: range)
+            }
+        }
+        return nil
+    }
+
+    /// Looks for a name in the later lines of a declaration that takes more than one line, up to the use.
+    private static func continuation(
+        of start: Int, declares use: SymbolUse, in lines: [String], rules: DeclarationRules
+    ) -> TextPlace? {
+        let first = lines[start], indent = first.indentation
+        // "const {", with one name per line up to "} = props".
+        if first.firstRange(#"\b(?:let|var|val|const)\s*(?:mut\s+)?[\w.:]*\s*[({\[]\s*$"#) != nil {
+            guard let end = (start + 1..<max(use.place.line + 1, start + 1)).first(where: { lines[$0].indentation <= indent }),
+                  lines[end].firstRange(#"^\s*[)}\]].*=(?!=)"#) != nil else { return nil }
+            let name = #"(?:^|,)\s*(?:\.\.\.)?(?:\w+\s*:\s*)?[({\[]?\s*(\#(use.name))\s*(?:[,=})\]]|$)"#
+            return place(of: [name], in: (start + 1..<end).reversed(), lines: lines, side: use.place.side)
+        }
+
+        // "guard let a = b," or "let a = 1,", with another declaration in the next line.
+        guard first.firstRange(#"^\s*(?:\}?\s*else\s+)?(?:guard|if|while|let|var|val|const)\b"#) != nil else { return nil }
+        var depth = 0, continued: [Int] = []
+        for index in start..<use.place.line {
+            let text = lines[index].trimmingCharacters(in: .whitespaces)
+            if index > start, depth == 0 { continued.append(index) }
+            depth += text.reduce(0) { $0 + ("([{".contains($1) ? 1 : ")]}".contains($1) ? -1 : 0) }
+            // After "} else if".
+            if index == start { depth = max(depth, 0) }
+            guard depth > 0 || text.hasSuffix(",") || ["guard", "if", "while", "let", "var", "const"].contains(text) else { break }
+        }
+        let isList = first.firstRange(#"^\s*(?:let|var|val|const)\b"#) != nil
+        let patterns = rules.variables + (isList ? [#"^\s*(\#(use.name))\s*(?::[^=]*)?(?:=(?!=)|[,;]|$)"#] : [])
+        return place(of: patterns, in: continued.reversed(), lines: lines, side: use.place.side)
+    }
+
+    private static func place(of patterns: [String], in indices: [Int], lines: [String], side: DiffSide) -> TextPlace? {
+        for index in indices where lines[index].utf8.count < 1000 {
+            if let range = patterns.lazy.compactMap(lines[index].firstRange).first {
+                return TextPlace(side: side, line: index, range: range)
             }
         }
         return nil
@@ -296,7 +353,7 @@ private nonisolated enum Patterns {
     }
 }
 
-private nonisolated extension String {
+nonisolated extension String {
     var fullRange: NSRange { NSRange(location: 0, length: utf16.count) }
 
     var indentation: Int { prefix { $0 == " " || $0 == "\t" }.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) } }
