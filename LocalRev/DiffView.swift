@@ -1,0 +1,623 @@
+import AppKit
+import SwiftUI
+
+/// The side-by-side diff: the working copy on the left and the base on the right, like in Xcode.
+struct DiffView: NSViewRepresentable {
+    var model: ReviewModel
+    var diff: FileDiff
+    var theme: Theme
+    var changeColors: ChangeColors
+
+    func makeNSView(context: Context) -> DiffContainerView { DiffContainerView(model: model) }
+
+    func updateNSView(_ view: DiffContainerView, context: Context) {
+        view.update(
+            diff: diff, theme: theme, changeColors: changeColors,
+            comments: model.comments(in: diff.file.path), drafts: model.drafts.filter { $0.path == diff.file.path })
+    }
+}
+
+enum ChangeColors: String, CaseIterable {
+    case xcode, greenAndRed
+
+    var title: String {
+        switch self {
+        case .xcode: "One color, like Xcode"
+        case .greenAndRed: "Green for added, red for removed"
+        }
+    }
+
+    func color(for block: DiffBlock) -> NSColor {
+        switch self {
+        case .xcode: .systemRed
+        case .greenAndRed: block.old.isEmpty ? .systemGreen : block.new.isEmpty ? .systemRed : .systemBlue
+        }
+    }
+}
+
+/// Holds the scroller, and keeps the canvas in step with it.
+final class DiffContainerView: NSView {
+    private let scrollView = NSScrollView()
+    private let documentView = FlippedView()
+    private let canvas: DiffCanvas
+    private let marks = ChangeMarksView()
+    /// Set while the view has no size yet, and so cannot tell where its first change goes.
+    private var opensAtFirstChange = false
+
+    init(model: ReviewModel) {
+        canvas = DiffCanvas(model: model)
+        super.init(frame: .zero)
+        scrollView.hasVerticalScroller = true
+        scrollView.scrollerStyle = .legacy
+        scrollView.drawsBackground = false
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.documentView = documentView
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        canvas.scrollView = scrollView
+        addSubview(scrollView)
+        addSubview(canvas)
+        addSubview(marks)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
+        canvas.layoutChanged = { [weak self] in self?.resizeDocument() }
+        model.reveal = { [weak self] side, line in self?.reveal(side, line: line) }
+        model.moveToChange = { [weak self] step in self?.moveToChange(step) }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override var isFlipped: Bool { true }
+
+    func update(
+        diff: FileDiff, theme: Theme, changeColors: ChangeColors, comments: [ReviewComment], drafts: [Draft]
+    ) {
+        let isNewFile = diff.file.path != canvas.diff?.file.path
+        layer?.backgroundColor = theme.background.cgColor
+        scrollView.verticalScroller?.knobStyle = theme.isDark ? .light : .dark
+        // At another font size, the same part of the file stays on screen.
+        let isResized = !isNewFile && theme.lineHeight != canvas.lineHeight
+        let progress = scrollLimit > 0 ? scrollView.contentView.bounds.minY / scrollLimit : 0
+        canvas.update(diff: diff, theme: theme, changeColors: changeColors, comments: comments, drafts: drafts)
+        if isResized { scroll(to: progress * scrollLimit) }
+        if isNewFile {
+            canvas.resetScroll()
+            opensAtFirstChange = true
+            showFirstChange()
+        }
+    }
+
+    override func makeBackingLayer() -> CALayer { CALayer() }
+    override var wantsUpdateLayer: Bool { true }
+
+    override func layout() {
+        super.layout()
+        let scroller = NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+        scrollView.frame = bounds
+        canvas.frame = CGRect(x: 0, y: 0, width: bounds.width - scroller, height: bounds.height)
+        marks.frame = CGRect(x: bounds.width - scroller, y: 0, width: 3, height: bounds.height)
+        resizeDocument()
+        showFirstChange()
+    }
+
+    /// A file opens at its first change, which is what there is to review.
+    private func showFirstChange() {
+        guard opensAtFirstChange, bounds.height > 0 else { return }
+        opensAtFirstChange = false
+        scroll(to: 0)
+        if let first = canvas.diff?.blocks.first(where: \.isChange) { reveal(first) }
+    }
+
+    private func resizeDocument() {
+        let size = CGSize(width: max(scrollView.contentSize.width, 1), height: max(canvas.diffLayout.height, bounds.height))
+        if documentView.frame.size != size { documentView.setFrameSize(size) }
+        marks.marks = canvas.changeMarks
+        scrolled()
+    }
+
+    @objc private func scrolled() {
+        canvas.scroll = scrollView.contentView.bounds.minY
+    }
+
+    private var scrollLimit: CGFloat { max(documentView.frame.height - bounds.height, 0) }
+
+    private func scroll(to y: CGFloat) {
+        scrollView.contentView.scroll(to: CGPoint(x: 0, y: min(max(y, 0), scrollLimit)))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    private func reveal(_ side: DiffSide, line: Int) {
+        opensAtFirstChange = false
+        let layout = canvas.diffLayout
+        scroll(to: layout.scroll(toShow: layout.side(side).top(of: line - 1), on: side, viewHeight: bounds.height))
+    }
+
+    private func reveal(_ block: DiffBlock) {
+        // Of the two, the side that has lines says where the change is.
+        if block.new.isEmpty { reveal(.old, line: block.old.lowerBound + 1) } else { reveal(.new, line: block.new.lowerBound + 1) }
+    }
+
+    private func moveToChange(_ step: Int) {
+        guard let blocks = canvas.diff?.blocks.filter(\.isChange), !blocks.isEmpty else { return }
+        let layout = canvas.diffLayout
+        let positions = blocks.map { block in
+            let side: DiffSide = block.new.isEmpty ? .old : .new
+            let line = side == .new ? block.new.lowerBound : block.old.lowerBound
+            return layout.scroll(toShow: layout.side(side).top(of: line), on: side, viewHeight: bounds.height)
+        }
+        let now = scrollView.contentView.bounds.minY
+        if step > 0, let next = positions.first(where: { $0 > now + 1 }) { scroll(to: next) }
+        if step < 0, let previous = positions.last(where: { $0 < now - 1 }) { scroll(to: previous) }
+    }
+}
+
+private final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// Shows beside the scroller where the changes are.
+private final class ChangeMarksView: NSView {
+    /// Positions from 0 to 1.
+    var marks: [(range: ClosedRange<CGFloat>, color: NSColor)] = [] { didSet { needsDisplay = true } }
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        for mark in marks {
+            mark.color.setFill()
+            let top = mark.range.lowerBound * bounds.height
+            CGRect(x: 0, y: top, width: bounds.width, height: max(mark.range.upperBound * bounds.height - top, 2)).fill()
+        }
+    }
+}
+
+/// Draws the lines that are on screen, and hosts the comments between them.
+final class DiffCanvas: NSView, NSMenuItemValidation {
+    private struct Position: Comparable {
+        var line: Int
+        var character: Int
+        static func < (a: Position, b: Position) -> Bool { (a.line, a.character) < (b.line, b.character) }
+    }
+
+    private static let ribbonWidth: CGFloat = 44
+    private static let buttonSize: CGFloat = 18
+
+    private let model: ReviewModel
+    weak var scrollView: NSScrollView?
+    var layoutChanged: () -> Void = {}
+
+    private(set) var diff: FileDiff?
+    private(set) var diffLayout = DiffLayout(
+        blocks: [], new: .init(lineCount: 0, lineHeight: 1, inserts: []), old: .init(lineCount: 0, lineHeight: 1, inserts: []))
+    private var theme = Theme.current(choice: Theme.matchXcode, appearance: NSApp.effectiveAppearance)
+    private var changeColors = ChangeColors.xcode
+    var lineHeight: CGFloat { theme.lineHeight }
+
+    var scroll: CGFloat = 0 { didSet { if scroll != oldValue { positionChanged() } } }
+    private var horizontalScroll: CGFloat = 0
+    private var offsets: (new: CGFloat, old: CGFloat) = (0, 0)
+    private var hovered: (side: DiffSide, line: Int)?
+    private var selection: (side: DiffSide, anchor: Position, head: Position)?
+    private var cachedLines: [DiffSide: [Int: CTLine]] = [:]
+    private var cachedNumbers: [Int: (line: CTLine, width: CGFloat)] = [:]
+    private var longestLine: CGFloat = 0
+    private var gutterWidth: CGFloat = 60
+
+    private var cards: [CardID: Card] = [:]
+
+    init(model: ReviewModel) {
+        self.model = model
+        super.init(frame: .zero)
+        clipsToBounds = true
+        setAccessibilityRole(.textArea)
+        setAccessibilityLabel("Changes")
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    /// The app is used next to a terminal, so one click must be enough to comment.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    // MARK: Content
+
+    func update(diff: FileDiff, theme: Theme, changeColors: ChangeColors, comments: [ReviewComment], drafts: [Draft]) {
+        if diff.file.path != self.diff?.file.path {
+            selection = nil
+            hovered = nil
+        }
+        self.diff = diff
+        self.theme = theme
+        self.changeColors = changeColors
+        cachedLines = [:]
+        cachedNumbers = [:]
+        let characterWidth = ("0" as NSString).size(withAttributes: [.font: theme.font]).width
+        let digits = CGFloat(String(max(diff.new.lines.count, diff.old.lines.count, 100)).count)
+        gutterWidth = (digits * characterWidth * 0.85 + 16 + Self.buttonSize).rounded(.up)
+        longestLine = CGFloat(max(diff.new.lines.lazy.map(\.utf16.count).max() ?? 0, diff.old.lines.lazy.map(\.utf16.count).max() ?? 0))
+            * characterWidth
+        updateCards(comments: comments, drafts: drafts)
+        rebuildLayout()
+        horizontalScroll = min(horizontalScroll, horizontalLimit)
+    }
+
+    func resetScroll() { horizontalScroll = 0 }
+
+    private func rebuildLayout() {
+        guard let diff else { return }
+        func side(_ side: DiffSide) -> DiffLayout.Side {
+            var heights: [Int: CGFloat] = [:]
+            for card in cards.values where card.side == side { heights[card.line, default: 0] += card.height }
+            return .init(lineCount: diff.text(side).lines.count, lineHeight: theme.lineHeight,
+                         inserts: heights.map { .init(line: $0.key, height: $0.value) }.sorted { $0.line < $1.line })
+        }
+        diffLayout = DiffLayout(blocks: diff.blocks, new: side(.new), old: side(.old))
+        layoutChanged()
+        positionChanged()
+    }
+
+    private func positionChanged() {
+        offsets = diffLayout.offsets(scroll: scroll, viewHeight: bounds.height)
+        placeCards()
+        updateHover()
+        needsDisplay = true
+    }
+
+    override func setFrameSize(_ size: NSSize) {
+        super.setFrameSize(size)
+        positionChanged()
+    }
+
+    // MARK: Geometry
+
+    private var paneWidth: CGFloat { max((bounds.width - Self.ribbonWidth) / 2, 0) }
+    private func paneStart(_ side: DiffSide) -> CGFloat { side == .new ? 0 : paneWidth + Self.ribbonWidth }
+    private func offset(_ side: DiffSide) -> CGFloat { side == .new ? offsets.new : offsets.old }
+    private var horizontalLimit: CGFloat { max(longestLine + 40 - (paneWidth - gutterWidth), 0) }
+
+    private func side(at point: CGPoint) -> DiffSide? {
+        if point.x < paneWidth { return .new }
+        return point.x >= paneStart(.old) ? .old : nil
+    }
+
+    private func buttonFrame(_ side: DiffSide, line: Int) -> CGRect {
+        let size = min(Self.buttonSize, theme.lineHeight)
+        return CGRect(x: paneStart(side) + gutterWidth - size - 2,
+                      y: diffLayout.side(side).top(of: line) - offset(side) + (theme.lineHeight - size) / 2,
+                      width: size, height: size)
+    }
+
+    var changeMarks: [(range: ClosedRange<CGFloat>, color: NSColor)] {
+        guard let diff, diffLayout.height > 0 else { return [] }
+        return diff.blocks.filter(\.isChange).map { block in
+            let side: DiffSide = block.new.isEmpty ? .old : .new
+            let lines = side == .new ? block.new : block.old
+            let layout = diffLayout.side(side), height = max(layout.height, 1)
+            return (layout.top(of: lines.lowerBound) / height...layout.top(of: lines.upperBound) / height,
+                    changeColors.color(for: block))
+        }
+    }
+
+    // MARK: Drawing
+
+    override func draw(_ dirtyRect: NSRect) {
+        theme.background.setFill()
+        bounds.fill()
+        guard let diff, let context = NSGraphicsContext.current?.cgContext else { return }
+        for block in diff.blocks where block.isChange { drawBand(block) }
+        for side in [DiffSide.new, .old] { drawText(side, diff.text(side), in: context) }
+        if let hovered { drawButton(hovered.side, line: hovered.line) }
+    }
+
+    private func drawBand(_ block: DiffBlock) {
+        let new = diffLayout.new.top(of: block.new.lowerBound) - offsets.new...diffLayout.new.top(of: block.new.upperBound) - offsets.new
+        let old = diffLayout.old.top(of: block.old.lowerBound) - offsets.old...diffLayout.old.top(of: block.old.upperBound) - offsets.old
+        guard max(new.upperBound, old.upperBound) >= 0, min(new.lowerBound, old.lowerBound) <= bounds.height else { return }
+
+        // A side without lines still gets a thin line, which shows where the others belong.
+        let left = paneWidth, right = paneStart(.old), middle = (left + right) / 2
+        let path = NSBezierPath()
+        path.move(to: CGPoint(x: 0, y: new.lowerBound))
+        path.line(to: CGPoint(x: left, y: new.lowerBound))
+        path.curve(to: CGPoint(x: right, y: old.lowerBound),
+                   controlPoint1: CGPoint(x: middle, y: new.lowerBound), controlPoint2: CGPoint(x: middle, y: old.lowerBound))
+        path.line(to: CGPoint(x: bounds.width, y: old.lowerBound))
+        path.line(to: CGPoint(x: bounds.width, y: max(old.upperBound, old.lowerBound + 1)))
+        path.line(to: CGPoint(x: right, y: max(old.upperBound, old.lowerBound + 1)))
+        path.curve(to: CGPoint(x: left, y: max(new.upperBound, new.lowerBound + 1)),
+                   controlPoint1: CGPoint(x: middle, y: max(old.upperBound, old.lowerBound + 1)),
+                   controlPoint2: CGPoint(x: middle, y: max(new.upperBound, new.lowerBound + 1)))
+        path.line(to: CGPoint(x: 0, y: max(new.upperBound, new.lowerBound + 1)))
+        path.close()
+        changeColors.color(for: block).withAlphaComponent(theme.isDark ? 0.2 : 0.14).setFill()
+        path.fill()
+    }
+
+    private func drawText(_ side: DiffSide, _ text: FileText, in context: CGContext) {
+        let layout = diffLayout.side(side), offset = offset(side), start = paneStart(side)
+        let textStart = start + gutterWidth
+        let baseline = ((theme.lineHeight - theme.font.ascender + theme.font.descender) / 2 + theme.font.ascender).rounded()
+
+        var line = layout.firstLine(below: offset)
+        while line < layout.lineCount {
+            let y = layout.top(of: line) - offset
+            guard y < bounds.height else { break }
+            defer { line += 1 }
+
+            let number = cachedNumber(line + 1)
+            context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+            context.textPosition = CGPoint(x: textStart - Self.buttonSize - 8 - number.width, y: y + baseline)
+            CTLineDraw(number.line, context)
+
+            let drawn = cachedLine(line, side)
+            context.saveGState()
+            context.clip(to: CGRect(x: textStart, y: y, width: paneWidth - gutterWidth, height: theme.lineHeight))
+            if let emphasis = text.emphasis[line], emphasis.length > 0 {
+                fill(emphasis.location..<NSMaxRange(emphasis), of: drawn, x: textStart, y: y,
+                     with: (block(at: line, side).map(changeColors.color) ?? .systemRed).withAlphaComponent(0.3))
+            }
+            if let selected = selectedCharacters(in: line, side) {
+                fill(selected, of: drawn, x: textStart, y: y, with: theme.selection)
+            }
+            context.textPosition = CGPoint(x: textStart - horizontalScroll, y: y + baseline)
+            CTLineDraw(drawn, context)
+            context.restoreGState()
+        }
+    }
+
+    private func block(at line: Int, _ side: DiffSide) -> DiffBlock? {
+        diff?.blocks.first { ($0.isChange) && (side == .new ? $0.new : $0.old).contains(line) }
+    }
+
+    private func fill(_ range: Range<Int>, of line: CTLine, x: CGFloat, y: CGFloat, with color: NSColor) {
+        let from = CTLineGetOffsetForStringIndex(line, range.lowerBound, nil)
+        let to = CTLineGetOffsetForStringIndex(line, range.upperBound, nil)
+        color.setFill()
+        CGRect(x: x - horizontalScroll + from, y: y, width: max(to - from, 3), height: theme.lineHeight).fill(using: .sourceOver)
+    }
+
+    private func drawButton(_ side: DiffSide, line: Int) {
+        let frame = buttonFrame(side, line: line)
+        NSColor.controlAccentColor.setFill()
+        NSBezierPath(roundedRect: frame, xRadius: 5, yRadius: 5).fill()
+        NSColor.white.setStroke()
+        let plus = NSBezierPath()
+        plus.lineWidth = 2
+        plus.lineCapStyle = .round
+        plus.move(to: CGPoint(x: frame.midX - 4, y: frame.midY))
+        plus.line(to: CGPoint(x: frame.midX + 4, y: frame.midY))
+        plus.move(to: CGPoint(x: frame.midX, y: frame.midY - 4))
+        plus.line(to: CGPoint(x: frame.midX, y: frame.midY + 4))
+        plus.stroke()
+    }
+
+    private func cachedNumber(_ number: Int) -> (line: CTLine, width: CGFloat) {
+        if let cached = cachedNumbers[number] { return cached }
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: String(number), attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: theme.font.pointSize * 0.8, weight: .regular),
+            .foregroundColor: theme.lineNumber,
+        ]))
+        let entry = (line: line, width: CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)))
+        cachedNumbers[number] = entry
+        return entry
+    }
+
+    /// Longer lines are cut on screen, because laying them out would stall scrolling.
+    private static let drawnCharacters = 4000
+
+    private func cachedLine(_ index: Int, _ side: DiffSide) -> CTLine {
+        if let line = cachedLines[side]?[index] { return line }
+        let text = diff?.text(side) ?? FileText()
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.tabStops = []
+        paragraph.defaultTabInterval = 4 * ("0" as NSString).size(withAttributes: [.font: theme.font]).width
+        let string = NSMutableAttributedString(string: String(text.lines[index].prefix(Self.drawnCharacters)), attributes: [
+            .font: theme.font, .foregroundColor: theme.color(.plain), .paragraphStyle: paragraph,
+        ])
+        if text.tokens.indices.contains(index) {
+            for run in text.tokens[index] where NSMaxRange(run.range) <= string.length {
+                string.addAttributes([.font: theme.font(run.token), .foregroundColor: theme.color(run.token)], range: run.range)
+            }
+        }
+        let line = CTLineCreateWithAttributedString(string)
+        cachedLines[side, default: [:]][index] = line
+        return line
+    }
+
+    // MARK: Mouse
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(
+            rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
+    }
+
+    override func mouseMoved(with event: NSEvent) { updateHover() }
+
+    override func mouseExited(with event: NSEvent) {
+        if hovered != nil {
+            hovered = nil
+            needsDisplay = true
+        }
+    }
+
+    private func updateHover() {
+        guard let window else { return }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        let isOverCard = cards.values.contains { !$0.view.isHidden && $0.view.frame.contains(point) }
+        var target: (side: DiffSide, line: Int)?
+        if bounds.contains(point), !isOverCard, let side = side(at: point),
+           let line = diffLayout.side(side).line(at: point.y + offset(side)) { target = (side, line) }
+        if target?.side != hovered?.side || target?.line != hovered?.line {
+            hovered = target
+            needsDisplay = true
+        }
+        let isOverText = target != nil && point.x >= paneStart(target!.side) + gutterWidth
+        if bounds.contains(point), !isOverCard { (isOverText ? NSCursor.iBeam : .arrow).set() }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        selection = nil
+        needsDisplay = true
+        let point = convert(event.locationInWindow, from: nil)
+        guard let side = side(at: point) else { return }
+        if point.x < paneStart(side) + gutterWidth {
+            guard let line = diffLayout.side(side).line(at: point.y + offset(side)),
+                  buttonFrame(side, line: line).insetBy(dx: -3, dy: -3).contains(point) else { return }
+            model.startDraft(side: side, line: line + 1)
+            return
+        }
+        guard let position = position(at: point, on: side) else { return }
+        if event.clickCount > 1 {
+            selectWord(at: position, on: side)
+        } else {
+            selection = (side, position, position)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let current = selection,
+              let head = position(at: convert(event.locationInWindow, from: nil), on: current.side) else { return }
+        selection?.head = head
+        scrollView?.documentView?.autoscroll(with: event)
+        needsDisplay = true
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) {
+            let limited = min(max(horizontalScroll - event.scrollingDeltaX, 0), horizontalLimit)
+            if limited != horizontalScroll {
+                horizontalScroll = limited
+                needsDisplay = true
+            }
+        } else {
+            scrollView?.scrollWheel(with: event)
+        }
+    }
+
+    // MARK: Selecting and copying
+
+    private func position(at point: CGPoint, on side: DiffSide) -> Position? {
+        let layout = diffLayout.side(side)
+        guard layout.lineCount > 0 else { return nil }
+        let y = point.y + offset(side)
+        let line = layout.line(at: y) ?? min(max(layout.firstLine(below: y), 0), layout.lineCount - 1)
+        let x = point.x - paneStart(side) - gutterWidth + horizontalScroll
+        return Position(line: line, character: max(CTLineGetStringIndexForPosition(cachedLine(line, side), CGPoint(x: x, y: 0)), 0))
+    }
+
+    private func selectWord(at position: Position, on side: DiffSide) {
+        guard let text = diff?.text(side).lines[position.line], position.character < text.utf16.count else { return }
+        let range = NSAttributedString(string: text).doubleClick(at: position.character)
+        selection = (side, Position(line: position.line, character: range.location),
+                     Position(line: position.line, character: NSMaxRange(range)))
+    }
+
+    private func selectedCharacters(in line: Int, _ side: DiffSide) -> Range<Int>? {
+        guard let selection, selection.side == side, selection.anchor != selection.head else { return nil }
+        let from = min(selection.anchor, selection.head), to = max(selection.anchor, selection.head)
+        guard line >= from.line, line <= to.line, let length = diff?.text(side).lines[line].utf16.count else { return nil }
+        let start = line == from.line ? min(from.character, length) : 0
+        let end = line == to.line ? min(to.character, length) : length
+        return start <= end ? start..<end : nil
+    }
+
+    @objc func copy(_ sender: Any?) {
+        guard let selection, let diff else { return }
+        let from = min(selection.anchor.line, selection.head.line), to = max(selection.anchor.line, selection.head.line)
+        let text = (from...to).compactMap { line -> String? in
+            selectedCharacters(in: line, selection.side).map {
+                (diff.text(selection.side).lines[line] as NSString).substring(with: NSRange($0))
+            }
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text.joined(separator: "\n"), forType: .string)
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        item.action != #selector(copy(_:)) || selection.map { $0.anchor != $0.head } ?? false
+    }
+
+    // MARK: Comments
+
+    private enum CardID: Hashable {
+        case comment(Int)
+        case draft(UUID)
+    }
+
+    private struct Card {
+        var view: NSHostingView<AnyView>
+        var side: DiffSide
+        /// 0-based.
+        var line: Int
+        /// Where it goes among the cards on the same line.
+        var order: Int
+        var height: CGFloat
+    }
+
+    private func updateCards(comments: [ReviewComment], drafts: [Draft]) {
+        var wanted: [CardID: (side: DiffSide, line: Int, order: Int, view: AnyView)] = [:]
+        for comment in comments where !drafts.contains(where: { $0.number == comment.number }) {
+            wanted[.comment(comment.number)] = (
+                comment.side, comment.line - 1, comment.number, AnyView(CommentCard(model: model, comment: comment)))
+        }
+        for draft in drafts {
+            wanted[.draft(draft.id)] = (
+                draft.side, draft.line - 1, draft.number ?? .max, AnyView(DraftCard(model: model, draft: draft)))
+        }
+        for (id, card) in cards where wanted[id] == nil {
+            card.view.removeFromSuperview()
+            cards[id] = nil
+        }
+        for (id, item) in wanted {
+            // A comment on a side that no longer has lines, such as of a deleted file, has nowhere to go.
+            let count = diff?.text(item.side).lines.count ?? 0
+            guard count > 0 else {
+                cards[id]?.view.removeFromSuperview()
+                cards[id] = nil
+                continue
+            }
+            let line = min(max(item.line, 0), count - 1)
+            // Measured at its own height, whatever the height of the view around it, which follows from this.
+            let root = AnyView(item.view
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self, of: \.size.height) { [weak self] in self?.setHeight($0, of: id) }
+                .frame(maxHeight: .infinity, alignment: .top))
+            if var card = cards[id] {
+                card.view.rootView = root
+                (card.side, card.line, card.order) = (item.side, line, item.order)
+                cards[id] = card
+            } else {
+                let view = NSHostingView(rootView: root)
+                view.sizingOptions = []
+                addSubview(view)
+                cards[id] = Card(view: view, side: item.side, line: line, order: item.order, height: 120)
+            }
+        }
+    }
+
+    private func setHeight(_ height: CGFloat, of id: CardID) {
+        guard let card = cards[id], abs(card.height - height) > 0.5 else { return }
+        cards[id]?.height = height
+        // SwiftUI reports sizes in the middle of its own layout.
+        DispatchQueue.main.async { self.rebuildLayout() }
+    }
+
+    private func placeCards() {
+        let groups = Dictionary(grouping: cards.values) { "\($0.side.rawValue) \($0.line)" }
+        for group in groups.values {
+            guard let first = group.first else { continue }
+            var y = diffLayout.side(first.side).top(of: first.line) + theme.lineHeight - offset(first.side)
+            for card in group.sorted(by: { $0.order < $1.order }) {
+                let frame = CGRect(x: paneStart(card.side) + gutterWidth, y: y,
+                                   width: min(max(paneWidth - gutterWidth - 12, 200), 760), height: card.height)
+                if card.view.frame != frame { card.view.frame = frame }
+                card.view.isHidden = !frame.intersects(bounds)
+                y += card.height
+            }
+        }
+    }
+}

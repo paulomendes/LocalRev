@@ -1,0 +1,123 @@
+import AppKit
+import SwiftUI
+import Testing
+@testable import LocalRev
+
+/// Takes clicks and shortcuts like the window in front, which a test cannot make itself while the user works elsewhere.
+final class KeyWindow: NSWindow {
+    override var isKeyWindow: Bool { true }
+}
+
+/// Drives a real window the way the user does, with this process standing in for Claude Code.
+@MainActor @Suite(.serialized) struct ReviewWindowTests {
+    private func canvas(in view: NSView) -> DiffCanvas? {
+        view as? DiffCanvas ?? view.subviews.lazy.compactMap { canvas(in: $0) }.first
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async {
+        for _ in 0..<100 where !condition() { try? await Task.sleep(for: .milliseconds(50)) }
+    }
+
+    /// Return with modifiers. Says whether a button took it.
+    private func press(_ modifiers: NSEvent.ModifierFlags, in window: NSWindow) -> Bool {
+        window.performKeyEquivalent(with: NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+            isARepeat: false, keyCode: 36)!)
+    }
+
+    @Test func commentsGoOutAndAnswersComeBack() async throws {
+        let folder = URL.temporaryDirectory.appending(path: "LocalRevWindow-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let lines = (1...80).map { "let value\($0) = \($0)" }
+        try lines.joined(separator: "\n").write(to: folder.appending(path: "a.swift"), atomically: true, encoding: .utf8)
+        let process = Process()
+        process.executableURL = URL(filePath: "/usr/bin/git")
+        process.arguments = ["init", "-q", folder.path]
+        try process.run()
+        process.waitUntilExit()
+
+        let root = try #require(Git.root(of: folder.path))
+        let store = ReviewStore(root: root)
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        let model = ReviewModel(root: root)
+        let window = KeyWindow(contentViewController: NSHostingController(rootView: ReviewView(model: model)))
+        window.isReleasedWhenClosed = false
+        window.setFrame(CGRect(x: 50, y: 50, width: 1200, height: 700), display: true)
+        window.orderFront(nil)
+        model.start(byClaude: false)
+        defer {
+            model.stop()
+            window.close()
+        }
+        await waitUntil { model.diff != nil && window.contentView.flatMap { canvas(in: $0) }?.diffLayout.new.lineCount == 80 }
+        #expect(model.connection == .none)
+
+        // The plus button of line 3.
+        let canvas = try #require(window.contentView.flatMap { self.canvas(in: $0) })
+        let point = canvas.convert(CGPoint(x: 45, y: canvas.diffLayout.new.top(of: 2) + 10), to: nil)
+        window.sendEvent(try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
+        let draft = try #require(model.drafts.first)
+
+        let saved = UserDefaults.standard.double(forKey: Preferences.fontSizeChange)
+        let lineHeight = canvas.lineHeight
+        Preferences.changeFontSize(by: 4)
+        await waitUntil { canvas.lineHeight > lineHeight }
+        #expect(canvas.lineHeight > lineHeight)
+        Preferences.changeFontSize(by: -4)
+        await waitUntil { canvas.lineHeight == lineHeight }
+        #expect(canvas.lineHeight == lineHeight)
+        UserDefaults.standard.set(saved, forKey: Preferences.fontSizeChange)
+
+        #expect(draft.line == 3)
+        #expect(draft.code == "let value3 = 3")
+        draft.text = "Why three?"
+        await waitUntil { window.firstResponder is NSTextView }
+        #expect(press(.command, in: window))
+        await waitUntil { model.drafts.isEmpty }
+        #expect(model.bankedComments.map(\.number) == [1])
+        model.startDraft(side: .new, line: 9)
+        try #require(model.drafts.first).text = "Rename this"
+        model.bank(try #require(model.drafts.first))
+        #expect(model.bankedComments.map(\.number) == [1, 2])
+        #expect(store.claimBatches().isEmpty)
+
+        store.setProcess(.claude, pid: getpid())
+        store.setProcess(.waiter, pid: getpid())
+        await waitUntil { model.connection == .listening }
+        #expect(model.connection == .listening)
+
+        // An edit above the comments, right before they are sent.
+        try (["// new"] + lines).joined(separator: "\n")
+            .write(to: folder.appending(path: "a.swift"), atomically: true, encoding: .utf8)
+        model.sendBanked()
+        #expect(store.claimBatches().flatMap(\.items).map(\.line) == [4, 10])
+
+        store.add(Reply(number: 2, text: "Renamed.", date: Date()))
+        await waitUntil { model.review.comments.map(\.status) == [.delivered, .answered] }
+        #expect(model.review.comments.map(\.status) == [.delivered, .answered])
+        #expect(model.review.comments[1].thread.last?.text == "Renamed.")
+
+        model.followUp(2, text: "Better name?")
+        #expect(store.claimBatches().flatMap(\.items).first?.isFollowUp == true)
+
+        // A banked reply can be taken back without losing the conversation.
+        store.add(Reply(number: 2, text: "Yes.", date: Date()))
+        await waitUntil { model.review.comments[1].status == .answered }
+        model.bankFollowUp(2, text: "Thanks")
+        #expect(model.bankedComments.map(\.number) == [2])
+        model.deleteBanked(2)
+        #expect(model.review.comments[1].thread.last?.text == "Yes.")
+        #expect(model.review.comments[1].status == .answered)
+
+        model.startDraft(side: .new, line: 5)
+        try #require(model.drafts.first).text = "And this?"
+        await waitUntil { window.firstResponder is NSTextView }
+        #expect(press([.command, .shift], in: window))
+        await waitUntil { model.drafts.isEmpty }
+        #expect(store.claimBatches().flatMap(\.items).map(\.text) == ["And this?"])
+    }
+}

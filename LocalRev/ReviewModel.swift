@@ -1,0 +1,378 @@
+import AppKit
+import Observation
+
+/// A comment being written. Lives in the model so that switching files or refreshing keeps it.
+@Observable
+final class Draft: Identifiable {
+    let id = UUID()
+    let path: String
+    let side: DiffSide
+    var line: Int
+    let code: String
+    var text: String
+    /// Set while editing a banked comment, which keeps its number.
+    let number: Int?
+
+    init(path: String, side: DiffSide, line: Int, code: String, text: String = "", number: Int? = nil) {
+        self.path = path
+        self.side = side
+        self.line = line
+        self.code = code
+        self.text = text
+        self.number = number
+    }
+
+    var isEmpty: Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+}
+
+/// Everything one review window shows, for one repository.
+@Observable
+final class ReviewModel {
+    enum Connection {
+        /// No Claude Code session: comments can be banked, and sent once one connects.
+        case none
+        /// Claude Code is waiting for comments.
+        case listening
+        /// Claude Code is busy. Comments sent now reach it when it finishes.
+        case working
+    }
+
+    let root: String
+    var name: String { (root as NSString).lastPathComponent }
+
+    private(set) var branch = ""
+    private(set) var scopes: [ReviewScope] = [.uncommitted]
+    private(set) var scope = ReviewScope.uncommitted
+    private(set) var files: [ChangedFile] = []
+    private(set) var isLoading = true
+    private(set) var diff: FileDiff?
+    private(set) var review: Review
+    private(set) var drafts: [Draft] = []
+    private(set) var connection = Connection.none
+    /// Numbers of the comments that show only their title.
+    private(set) var collapsedComments: Set<Int> = []
+
+    var selectedPath: String? {
+        didSet { if selectedPath != oldValue { loadDiff() } }
+    }
+
+    /// Moves the diff to a line or a change. Set by the diff view while it is on screen.
+    @ObservationIgnored var reveal: ((DiffSide, Int) -> Void)?
+    @ObservationIgnored var moveToChange: ((Int) -> Void)?
+
+    @ObservationIgnored private let git: Git
+    @ObservationIgnored private let store: ReviewStore
+    @ObservationIgnored private var base = ""
+    @ObservationIgnored private var symbols = SymbolIndex()
+    @ObservationIgnored private var scopeWasChosen = false
+    @ObservationIgnored private var watchers: [FileWatcher] = []
+    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var needsRefresh = false
+    @ObservationIgnored private var diffTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingReveal: (path: String, side: DiffSide, line: Int)?
+
+    init(root: String) {
+        self.root = root
+        git = Git(root: root)
+        store = ReviewStore(root: root)
+        review = store.loadReview()
+    }
+
+    /// - Parameter byClaude: whether a Claude Code session asked for this window.
+    func start(byClaude: Bool) {
+        // A session left over from an earlier window no longer listens.
+        if !byClaude, store.process(.waiter) == nil { store.setProcess(.claude, pid: nil) }
+        store.setProcess(.window, pid: getpid())
+        syncWithClaude()
+        watchers = [
+            FileWatcher(root, latency: 0.25) { [weak self] in self?.repositoryChanged($0) },
+            FileWatcher(store.directory.path, latency: 0.05) { [weak self] _ in self?.syncWithClaude() },
+        ]
+        // Notices a session that quit, which leaves no trace in the files.
+        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncWithClaude() }
+        }
+        refresh()
+    }
+
+    func stop() {
+        watchers.forEach { $0.stop() }
+        timer?.invalidate()
+        store.setProcess(.window, pid: nil)
+        store.setProcess(.claude, pid: nil)
+    }
+
+    // MARK: Changes
+
+    func select(_ scope: ReviewScope) {
+        self.scope = scope
+        scopeWasChosen = true
+        refresh()
+    }
+
+    func refresh() {
+        guard refreshTask == nil else {
+            needsRefresh = true
+            return
+        }
+        refreshTask = Task {
+            repeat {
+                needsRefresh = false
+                await reload()
+            } while needsRefresh
+            refreshTask = nil
+        }
+    }
+
+    private func reload() async {
+        let git = git, chosen = scopeWasChosen ? scope : nil
+        let commented = Set(review.comments.map(\.path))
+        let result = await Task.detached(priority: .userInitiated) {
+            let bases = git.baseBranches()
+            let scopes = [.uncommitted, .lastCommit] + bases.map { ReviewScope.branch(base: $0.name) }
+            // The usual question before a pull request is what the whole branch changes.
+            let scope = chosen ?? bases.first { $0.commitsAhead > 0 }.map { .branch(base: $0.name) } ?? .uncommitted
+            let base = git.baseCommit(for: scope)
+            var files = git.changedFiles(since: base)
+            let missing = commented.subtracting(files.map(\.path)).filter { git.workingText($0) != nil }
+            files += missing.sorted().map { ChangedFile(path: $0, oldPath: $0, status: .unchanged) }
+            return (git.branchName(), scopes, scope, base, files)
+        }.value
+
+        (branch, scopes, scope) = (result.0, result.1, result.2)
+        base = result.3
+        if files != result.4 { files = result.4 }
+        isLoading = false
+
+        if let selectedPath, files.contains(where: { $0.path == selectedPath }) {
+            loadDiff()
+        } else {
+            selectedPath = files.first?.path
+        }
+
+        let paths = files.map(\.path)
+        let symbols = await Task.detached(priority: .utility) { git.declaredSymbols(inFilesLike: paths) }.value
+        if symbols.types != self.symbols.types || symbols.functions != self.symbols.functions
+            || symbols.variables != self.symbols.variables {
+            self.symbols = symbols
+            loadDiff()
+        }
+    }
+
+    private func repositoryChanged(_ paths: [String]) {
+        // Inside .git, only a new commit, a checkout or staging matters. The rest is noise.
+        let isRelevant = paths.contains { path in
+            guard let range = path.range(of: "/.git/") else { return true }
+            let inside = path[range.upperBound...]
+            return inside == "HEAD" || inside == "index" || inside.hasPrefix("refs/")
+        }
+        if isRelevant { refresh() }
+    }
+
+    private func loadDiff() {
+        diffTask?.cancel()
+        guard let file = files.first(where: { $0.path == selectedPath }) else {
+            diff = nil
+            return
+        }
+        let base = base, git = git, symbols = symbols
+        diffTask = Task {
+            let loaded = await Task.detached(priority: .userInitiated) {
+                FileDiff.load(file, base: base, git: git, symbols: symbols)
+            }.value
+            guard !Task.isCancelled else { return }
+            moveComments(in: loaded)
+            diff = loaded
+            if let target = pendingReveal, target.path == file.path {
+                pendingReveal = nil
+                // After the diff view has laid out the new file.
+                DispatchQueue.main.async { self.reveal?(target.side, target.line) }
+            }
+        }
+    }
+
+    // MARK: Comments
+
+    var bankedComments: [ReviewComment] { review.comments.filter { $0.status == .banked } }
+
+    func comments(in path: String) -> [ReviewComment] { review.comments.filter { $0.path == path } }
+
+    func toggleCollapsed(_ number: Int) { collapsedComments.formSymmetricDifference([number]) }
+
+    func show(_ comment: ReviewComment) {
+        collapsedComments.remove(comment.number)
+        if selectedPath == comment.path, diff?.file.path == comment.path {
+            reveal?(comment.side, comment.line)
+        } else {
+            pendingReveal = (comment.path, comment.side, comment.line)
+            selectedPath = comment.path
+        }
+    }
+
+    func startDraft(side: DiffSide, line: Int) {
+        guard let diff, diff.text(side).lines.indices.contains(line - 1) else { return }
+        let path = diff.file.path
+        guard !drafts.contains(where: { $0.path == path && $0.side == side && $0.line == line }) else { return }
+        drafts.removeAll { $0.isEmpty }
+        drafts.append(Draft(path: path, side: side, line: line, code: diff.text(side).lines[line - 1]))
+    }
+
+    func edit(_ comment: ReviewComment) {
+        guard comment.status == .banked, !drafts.contains(where: { $0.number == comment.number }) else { return }
+        drafts.append(Draft(
+            path: comment.path, side: comment.side, line: comment.line, code: comment.code,
+            text: comment.thread.last?.text ?? "", number: comment.number))
+    }
+
+    func discard(_ draft: Draft) { drafts.removeAll { $0.id == draft.id } }
+
+    func bank(_ draft: Draft) { _ = store(draft) }
+
+    func send(_ draft: Draft) {
+        if let number = store(draft) { send(numbers: [number]) }
+    }
+
+    func sendBanked() { send(numbers: bankedComments.map(\.number)) }
+
+    func bankFollowUp(_ number: Int, text: String) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, let index = index(of: number) else { return }
+        review.comments[index].thread.append(.init(author: .user, text: text, date: Date()))
+        review.comments[index].status = .banked
+        store.save(review)
+    }
+
+    func followUp(_ number: Int, text: String) {
+        bankFollowUp(number, text: text)
+        if bankedComments.contains(where: { $0.number == number }) { send(numbers: [number]) }
+    }
+
+    /// Deletes what was banked. A banked follow-up leaves the conversation before it in place.
+    func deleteBanked(_ number: Int) {
+        guard let index = index(of: number), review.comments[index].thread.count > 1 else { return remove(number) }
+        review.comments[index].thread.removeLast()
+        review.comments[index].status = .answered
+        store.save(review)
+    }
+
+    func remove(_ number: Int) {
+        review.comments.removeAll { $0.number == number }
+        drafts.removeAll { $0.number == number }
+        collapsedComments.remove(number)
+        if review.comments.isEmpty { review.nextNumber = 1 }
+        store.save(review)
+    }
+
+    func removeAnswered() {
+        for comment in review.comments where comment.status == .answered { remove(comment.number) }
+    }
+
+    /// Turns a draft into a banked comment and returns its number.
+    private func store(_ draft: Draft) -> Int? {
+        guard !draft.isEmpty else { return nil }
+        let message = ReviewComment.Message(
+            author: .user, text: draft.text.trimmingCharacters(in: .whitespacesAndNewlines), date: Date())
+        let number: Int
+        if let existing = draft.number, let index = index(of: existing) {
+            number = existing
+            review.comments[index].thread[review.comments[index].thread.count - 1] = message
+        } else {
+            number = review.nextNumber
+            review.nextNumber += 1
+            review.comments.append(ReviewComment(
+                number: number, path: draft.path, side: draft.side, line: draft.line, code: draft.code,
+                status: .banked, thread: [message]))
+        }
+        discard(draft)
+        store.save(review)
+        return number
+    }
+
+    private func send(numbers: [Int]) {
+        var items: [Batch.Item] = []
+        for number in numbers {
+            guard let index = index(of: number) else { continue }
+            // Its file may have changed since it was written, and may not be the one on screen.
+            if review.comments[index].side == .new, let lines = git.workingText(review.comments[index].path) {
+                review.comments[index].line = Self.line(of: review.comments[index].code, near: review.comments[index].line, in: lines)
+            }
+            let comment = review.comments[index]
+            review.comments[index].status = .queued
+            items.append(Batch.Item(
+                number: number, path: comment.path, side: comment.side, line: comment.line, code: comment.code,
+                text: comment.thread.last { $0.author == .user }?.text ?? "", isFollowUp: comment.thread.count > 1))
+        }
+        guard !items.isEmpty else { return }
+        // Saved first: Claude Code can only answer numbers that the saved review holds.
+        store.save(review)
+        store.enqueue(Batch(items: items))
+    }
+
+    private func index(of number: Int) -> Int? { review.comments.firstIndex { $0.number == number } }
+
+    /// Keeps comments on their code when lines above it come or go.
+    private func moveComments(in diff: FileDiff) {
+        for draft in drafts where draft.path == diff.file.path {
+            draft.line = Self.line(of: draft.code, near: draft.line, in: diff.text(draft.side).lines)
+        }
+        var review = review
+        for index in review.comments.indices where review.comments[index].path == diff.file.path {
+            let comment = review.comments[index]
+            review.comments[index].line = Self.line(of: comment.code, near: comment.line, in: diff.text(comment.side).lines)
+        }
+        if review != self.review {
+            self.review = review
+            store.save(review)
+        }
+    }
+
+    /// The 1-based line closest to `line` that reads `code`, or `line` itself when the code is gone.
+    static func line(of code: String, near line: Int, in lines: [String]) -> Int {
+        let start = line - 1
+        if lines.indices.contains(start), lines[start] == code { return line }
+        if !code.allSatisfy(\.isWhitespace) {
+            for distance in 1..<max(lines.count, 2) {
+                for candidate in [start - distance, start + distance]
+                where lines.indices.contains(candidate) && lines[candidate] == code { return candidate + 1 }
+            }
+        }
+        return min(max(line, 1), max(lines.count, 1))
+    }
+
+    // MARK: Xcode
+
+    func isOnDisk(_ path: String) -> Bool { FileManager.default.fileExists(atPath: root + "/" + path) }
+
+    func openInXcode(_ path: String, line: Int? = nil) {
+        guard isOnDisk(path) else { return NSSound.beep() }
+        let process = Process()
+        process.executableURL = URL(filePath: "/usr/bin/xed")
+        process.arguments = (line.map { ["--line", String($0)] } ?? []) + [root + "/" + path]
+        do { try process.run() } catch { NSSound.beep() }
+    }
+
+    // MARK: Claude Code
+
+    private func syncWithClaude() {
+        var review = review
+        for number in store.takeDeliveredNumbers() {
+            guard let index = review.comments.firstIndex(where: { $0.number == number }),
+                  review.comments[index].status == .queued else { continue }
+            review.comments[index].status = .delivered
+        }
+        for reply in store.takeReplies() {
+            guard let index = review.comments.firstIndex(where: { $0.number == reply.number }) else { continue }
+            review.comments[index].thread.append(.init(author: .claude, text: reply.text, date: reply.date))
+            review.comments[index].status = .answered
+        }
+        if review != self.review {
+            self.review = review
+            store.save(review)
+        }
+
+        let connection: Connection = store.process(.waiter) != nil ? .listening
+            : store.process(.claude) != nil ? .working : .none
+        if connection != self.connection { self.connection = connection }
+    }
+}

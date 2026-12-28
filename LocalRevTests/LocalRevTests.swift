@@ -1,0 +1,180 @@
+import Foundation
+import Testing
+@testable import LocalRev
+
+struct DiffTests {
+    @Test func readsHunksWithAndWithoutCounts() {
+        let changes = DiffBlock.parseHunks("""
+        --- a/x
+        +++ b/x
+        @@ -1 +1,2 @@ func a()
+        @@ -4,2 +5,0 @@
+        @@ -9,0 +9,3 @@
+        """)
+        #expect(changes == [
+            .init(old: 0..<1, new: 0..<2), .init(old: 3..<5, new: 5..<5), .init(old: 9..<9, new: 8..<11),
+        ])
+    }
+
+    @Test func fillsEqualBlocksBetweenChanges() {
+        let blocks = DiffBlock.blocks(changes: [.init(old: 1..<1, new: 1..<3)], oldCount: 4, newCount: 6)
+        #expect(blocks == [
+            DiffBlock(old: 0..<1, new: 0..<1, isChange: false),
+            DiffBlock(old: 1..<1, new: 1..<3, isChange: true),
+            DiffBlock(old: 1..<4, new: 3..<6, isChange: false),
+        ])
+    }
+
+    @Test func refusesChangesThatDoNotFitTheText() {
+        #expect(DiffBlock.blocks(changes: [], oldCount: 4, newCount: 6) == nil)
+        #expect(DiffBlock.blocks(changes: [.init(old: 0..<9, new: 0..<1)], oldCount: 4, newCount: 1) == nil)
+    }
+
+    @Test func findsACommentedLineAgain() {
+        #expect(ReviewModel.line(of: "b", near: 2, in: ["a", "b"]) == 2)
+        #expect(ReviewModel.line(of: "b", near: 2, in: ["a", "x", "y", "b"]) == 4)
+        #expect(ReviewModel.line(of: "gone", near: 9, in: ["a", "b"]) == 2)
+        #expect(ReviewModel.line(of: "b", near: 1, in: []) == 1)
+    }
+}
+
+struct DiffLayoutTests {
+    /// 100 equal lines, 50 added ones, 100 equal lines. A comment sits below new line 10.
+    private let layout = DiffLayout(
+        blocks: [
+            DiffBlock(old: 0..<100, new: 0..<100, isChange: false),
+            DiffBlock(old: 100..<100, new: 100..<150, isChange: true),
+            DiffBlock(old: 100..<200, new: 150..<250, isChange: false),
+        ],
+        new: .init(lineCount: 250, lineHeight: 10, inserts: [.init(line: 10, height: 80)]),
+        old: .init(lineCount: 200, lineHeight: 10, inserts: []))
+
+    @Test func reachesBothEnds() {
+        #expect(layout.height == 2580)
+        #expect(layout.offsets(scroll: 0, viewHeight: 500) == (0, 0))
+        let end = layout.offsets(scroll: 2080, viewHeight: 500)
+        #expect(abs(end.new - 2080) < 0.01)
+        #expect(abs(end.old - 1500) < 0.01)
+    }
+
+    @Test func showsALineWithTheTextAboveIt() {
+        for (side, line) in [(DiffSide.new, 200), (.old, 150), (.new, 120)] {
+            let y = layout.side(side).top(of: line)
+            let offsets = layout.offsets(scroll: layout.scroll(toShow: y, on: side, viewHeight: 500), viewHeight: 500)
+            #expect(abs(y - (side == .new ? offsets.new : offsets.old) - 150) < 2)
+        }
+        #expect(layout.scroll(toShow: 20, on: .new, viewHeight: 500) == 0)
+    }
+
+    @Test func linesUpEqualCodeAroundTheAlignedPoint() {
+        // Three quarters down, the aligned point is three quarters down the view, inside the last equal block.
+        let offsets = layout.offsets(scroll: 2080 * 0.75, viewHeight: 500)
+        let y = offsets.new + 375
+        #expect(abs((y - layout.new.top(of: 150)) - (offsets.old + 375 - layout.old.top(of: 100))) < 0.01)
+    }
+
+    @Test func leavesRoomBelowACommentedLine() {
+        #expect(layout.new.top(of: 10) == 100)
+        #expect(layout.new.top(of: 11) == 190)
+        #expect(layout.new.line(at: 105) == 10)
+        #expect(layout.new.line(at: 150) == nil)
+        #expect(layout.new.line(at: 191) == 11)
+        #expect(layout.new.firstLine(below: 195) == 11)
+    }
+}
+
+struct HighlighterTests {
+    private func tokens(_ line: String, file: String = "a.swift", symbols: SymbolIndex = SymbolIndex()) -> [String: SyntaxToken] {
+        let runs = Highlighter.highlight([line], language: .forFile(file), symbols: symbols)[0]
+        return Dictionary(runs.map { ((line as NSString).substring(with: $0.range), $0.token) }) { first, _ in first }
+    }
+
+    @Test func tellsProjectNamesFromSystemNames() {
+        let symbols = SymbolIndex(declarations: "struct Mine\n func helper\n(var total")
+        let found = tokens("let x = Mine(a: URL.self).helper().total", symbols: symbols)
+        #expect(found["let"] == .keyword)
+        #expect(found["x"] == .otherDeclaration)
+        #expect(found["Mine"] == .projectType)
+        #expect(found["URL"] == .systemType)
+        #expect(found["helper"] == .projectFunction)
+        #expect(found["total"] == .projectVariable)
+    }
+
+    @Test func keepsRangesRightAfterEmoji() {
+        #expect(tokens("let s = \"👩‍👩‍👧 é\" // done")["// done"] == .comment)
+    }
+
+    @Test func colorsParametersWrittenOnePerLine() {
+        let runs = Highlighter.highlight(["init(", "  item: Int,", "  other: Int)"], language: .forFile("a.swift"), symbols: SymbolIndex())
+        #expect(runs[1].first?.token == .otherDeclaration)
+        #expect(runs[2].first?.token == .otherDeclaration)
+    }
+
+    @Test func carriesBlockCommentsOverLines() {
+        let runs = Highlighter.highlight(["/* a", "b */ let c"], language: .forFile("a.swift"), symbols: SymbolIndex())
+        #expect(runs[1].first == SyntaxRun(range: NSRange(location: 0, length: 4), token: .comment))
+        #expect(runs[1].contains { $0.token == .keyword })
+    }
+}
+
+@Suite(.serialized) struct RepositoryTests {
+    private let folder: URL
+
+    init() throws {
+        folder = URL.temporaryDirectory.appending(path: "LocalRevTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+
+    private func shell(_ script: String) throws {
+        let process = Process()
+        process.executableURL = URL(filePath: "/bin/sh")
+        process.arguments = ["-ec", "cd '\(folder.path)'; git() { command git -c user.name=t -c user.email=t@example.com \"$@\"; }; " + script]
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+    }
+
+    @Test func listsEveryKindOfChangeOnABranch() throws {
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try shell("""
+        git init -q -b main
+        printf '1\\n2\\n3\\n' > "edited file.txt"; printf 'x\\n' > gone.txt; printf 'a\\nb\\nc\\nd\\n' > before.txt
+        git add .; git commit -qm one
+        git checkout -qb feature
+        printf '1\\nTWO\\n3\\n4\\n' > "edited file.txt"; git rm -q gone.txt; git mv before.txt after.txt
+        git add .; git commit -qm two
+        printf 'new\\nfile\\n' > untracked.txt
+        """)
+        let git = Git(root: folder.path)
+        #expect(git.branchName() == "feature")
+        #expect(git.baseBranches().map(\.name) == ["main"])
+        #expect(git.changedFiles(since: git.baseCommit(for: .uncommitted)).map(\.path) == ["untracked.txt"])
+
+        let base = git.baseCommit(for: .branch(base: "main"))
+        let files = git.changedFiles(since: base)
+        #expect(files.map(\.path) == ["after.txt", "edited file.txt", "gone.txt", "untracked.txt"])
+        #expect(files.map(\.status) == [.renamed, .modified, .deleted, .added])
+        #expect(files.map(\.additions) == [0, 2, 0, 2])
+
+        for file in files {
+            let diff = FileDiff.load(file, base: base, git: git, symbols: SymbolIndex())
+            #expect(diff.notice == nil)
+            #expect(diff.blocks.last?.new.upperBound == diff.new.lines.count)
+            #expect(diff.blocks.last?.old.upperBound == diff.old.lines.count)
+        }
+    }
+
+    @Test func handsEachBatchOverOnce() {
+        let store = ReviewStore(root: "/test/\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        let item = Batch.Item(number: 3, path: "a.swift", side: .new, line: 7, code: "x", text: "Why?", isFollowUp: false)
+        store.enqueue(Batch(items: [item]))
+        #expect(store.claimBatches().flatMap(\.items).map(\.number) == [3])
+        #expect(store.claimBatches().isEmpty)
+        #expect(store.takeDeliveredNumbers() == [3])
+        #expect(store.takeDeliveredNumbers().isEmpty)
+
+        let prompt = CommandLineTool.prompt(for: [item], store: store)
+        #expect(prompt.contains("## Comment #3\na.swift:7"))
+    }
+}

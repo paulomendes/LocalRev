@@ -1,0 +1,218 @@
+import Foundation
+
+nonisolated struct ChangedFile: Identifiable, Hashable, Sendable {
+    enum Status: String, Sendable {
+        case added = "A", modified = "M", deleted = "D", renamed = "R"
+        /// Not part of the change, listed because it has comments.
+        case unchanged = "–"
+    }
+
+    var path: String
+    var oldPath: String
+    var status: Status
+    var additions = 0
+    var deletions = 0
+
+    var id: String { path }
+    var name: String { (path as NSString).lastPathComponent }
+    var folder: String { (path as NSString).deletingLastPathComponent }
+}
+
+/// What the working copy is compared with.
+nonisolated enum ReviewScope: Hashable, Sendable {
+    case uncommitted
+    case lastCommit
+    case branch(base: String)
+
+    var title: String {
+        switch self {
+        case .uncommitted: "Uncommitted changes"
+        case .lastCommit: "Last commit"
+        case .branch(let base): "Branch vs \(base)"
+        }
+    }
+}
+
+/// Reads a repository with the git command line tool. Never writes to it.
+nonisolated struct Git: Sendable {
+    let root: String
+
+    /// The hash git gives to an empty tree, the base of a repository without commits.
+    private static let emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+    static func root(of directory: String) -> String? {
+        guard let path = run(["rev-parse", "--show-toplevel"], in: directory)?.trimmedText, !path.isEmpty else { return nil }
+        return path
+    }
+
+    func branchName() -> String {
+        text("symbolic-ref", "--short", "-q", "HEAD") ?? text("rev-parse", "--short", "HEAD") ?? "no commits"
+    }
+
+    /// Branches this one may have started from, closest first.
+    func baseBranches() -> [(name: String, commitsAhead: Int)] {
+        let current = branchName()
+        var names = [text("symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD")].compactMap(\.self)
+        for name in ["main", "master", "develop", "staging"] { names += ["origin/\(name)", name] }
+        var seen = Set<String>()
+        return names
+            .filter { $0 != current && seen.insert($0).inserted }
+            .compactMap { name in
+                text("rev-list", "--count", "\(name)..HEAD", "--").flatMap { Int($0) }.map { (name, $0) }
+            }
+            .enumerated()
+            .sorted { ($0.element.1, $0.offset) < ($1.element.1, $1.offset) }
+            .map { (name: $0.element.0, commitsAhead: $0.element.1) }
+    }
+
+    func baseCommit(for scope: ReviewScope) -> String {
+        let commit = switch scope {
+        case .uncommitted: text("rev-parse", "-q", "--verify", "HEAD")
+        case .lastCommit: text("rev-parse", "-q", "--verify", "HEAD~1")
+        case .branch(let base): text("merge-base", base, "HEAD")
+        }
+        return commit ?? Self.emptyTree
+    }
+
+    func changedFiles(since base: String) -> [ChangedFile] {
+        var files: [ChangedFile] = []
+        var fields = fields("diff", "--name-status", "-z", "-M", base, "--")[...]
+        while let status = fields.popFirst(), let first = fields.popFirst() {
+            switch status.first {
+            case "R", "C":
+                guard let new = fields.popFirst() else { break }
+                files.append(ChangedFile(path: new, oldPath: first, status: status.first == "R" ? .renamed : .added))
+            case "A": files.append(ChangedFile(path: first, oldPath: first, status: .added))
+            case "D": files.append(ChangedFile(path: first, oldPath: first, status: .deleted))
+            default: files.append(ChangedFile(path: first, oldPath: first, status: .modified))
+            }
+        }
+
+        var counts: [String: (Int, Int)] = [:]
+        fields = self.fields("diff", "--numstat", "-z", "-M", base, "--")[...]
+        while let entry = fields.popFirst() {
+            let parts = entry.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+            guard parts.count == 3 else { continue }
+            var path = String(parts[2])
+            if path.isEmpty {
+                _ = fields.popFirst()
+                path = fields.popFirst() ?? ""
+            }
+            counts[path] = (Int(parts[0]) ?? 0, Int(parts[1]) ?? 0)
+        }
+        for index in files.indices {
+            (files[index].additions, files[index].deletions) = counts[files[index].path] ?? (0, 0)
+        }
+
+        for path in self.fields("ls-files", "--others", "--exclude-standard", "-z") {
+            let lines = workingText(path)?.count ?? 0
+            files.append(ChangedFile(path: path, oldPath: path, status: .added, additions: lines))
+        }
+        return files.sorted { ($0.folder, $0.name) < ($1.folder, $1.name) }
+    }
+
+    /// The lines of a file on disk. Nil when it is missing, binary or too large to review.
+    func workingText(_ path: String) -> [String]? {
+        let url = URL(filePath: root).appending(path: path)
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              size.isRegularFile == true, (size.fileSize ?? 0) <= Self.sizeLimit,
+              let data = try? Data(contentsOf: url) else { return nil }
+        return Self.lines(data)
+    }
+
+    func text(of path: String, at commit: String) -> [String]? {
+        Self.run(["show", "\(commit):\(path)"], in: root).flatMap(Self.lines)
+    }
+
+    func changes(in file: ChangedFile, since base: String) -> [DiffBlock.Change] {
+        guard let data = Self.run(
+            ["diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "-M", base, "--", file.oldPath, file.path], in: root)
+        else { return [] }
+        return DiffBlock.parseHunks(String(decoding: data, as: UTF8.self))
+    }
+
+    /// Names declared in the repository, to color its own symbols apart from the system's.
+    func declaredSymbols(inFilesLike paths: [String]) -> SymbolIndex {
+        let extensions = Set(paths.map { ($0 as NSString).pathExtension }).filter { !$0.isEmpty }
+        guard !extensions.isEmpty else { return SymbolIndex() }
+        let pattern = "(^|[^A-Za-z0-9_])(\(SymbolIndex.keywords.joined(separator: "|"))) +[A-Za-z_][A-Za-z0-9_]*"
+        let data = Self.run(
+            ["grep", "-hoIE", "--untracked", pattern, "--"] + extensions.sorted().map { "*.\($0)" }, in: root)
+        return SymbolIndex(declarations: data.map { String(decoding: $0, as: UTF8.self) } ?? "")
+    }
+
+    // MARK: Running git
+
+    private static let sizeLimit = 4_000_000
+
+    private static func lines(_ data: Data) -> [String]? {
+        guard data.count <= sizeLimit, !data.prefix(8000).contains(0) else { return nil }
+        var text = String(decoding: data, as: UTF8.self)
+        if text.contains("\r\n") { text = text.replacingOccurrences(of: "\r\n", with: "\n") }
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        if lines.last == "" { lines.removeLast() }
+        return lines
+    }
+
+    private func text(_ arguments: String...) -> String? {
+        Self.run(arguments, in: root)?.trimmedText
+    }
+
+    private func fields(_ arguments: String...) -> [String] {
+        guard let data = Self.run(arguments, in: root) else { return [] }
+        return data.split(separator: 0, omittingEmptySubsequences: false).dropLast().map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    /// /usr/bin/git only looks up the git of the developer tools, which costs more than most of the calls here.
+    private static let executable: String = {
+        let direct = "/Applications/Xcode.app/Contents/Developer/usr/bin/git"
+        return FileManager.default.isExecutableFile(atPath: direct) ? direct : "/usr/bin/git"
+    }()
+
+    /// Runs git and returns what it printed, or nil when it failed.
+    ///
+    /// Not with Foundation's Process, which takes about 75 ms for each call. git itself needs 5.
+    private static func run(_ arguments: [String], in directory: String) -> Data? {
+        // fsmonitor off: a repository's own configuration must not start programs from here.
+        var full = ["git", "-C", directory, "-c", "core.fsmonitor=false", "-c", "core.quotepath=false"]
+        if arguments.first != "grep" { full.append("--literal-pathspecs") }
+        full += arguments
+        // Keeps git from taking the index lock, which could make Claude Code's own git commands fail.
+        let environment = ProcessInfo.processInfo.environment.merging(["GIT_OPTIONAL_LOCKS": "0"]) { $1 }
+
+        var pipe: [Int32] = [0, 0]
+        guard Darwin.pipe(&pipe) == 0 else { return nil }
+        let output = FileHandle(fileDescriptor: pipe[0], closeOnDealloc: true)
+
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_adddup2(&actions, pipe[1], STDOUT_FILENO)
+        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+        var attributes: posix_spawnattr_t?
+        posix_spawnattr_init(&attributes)
+        defer { posix_spawnattr_destroy(&attributes) }
+        // Calls run side by side, and none may hold on to another's pipe.
+        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT))
+
+        var argv = full.map { strdup($0) } + [nil]
+        var envp = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer { (argv + envp).forEach { free($0) } }
+        var pid: pid_t = 0
+        let result = posix_spawn(&pid, executable, &actions, &attributes, &argv, &envp)
+        close(pipe[1])
+        guard result == 0 else { return nil }
+
+        let data = try? output.readToEnd()
+        var status: Int32 = 0
+        while waitpid(pid, &status, 0) == -1, errno == EINTR {}
+        return status == 0 ? data ?? Data() : nil
+    }
+}
+
+private extension Data {
+    nonisolated var trimmedText: String {
+        String(decoding: self, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

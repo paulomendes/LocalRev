@@ -1,0 +1,250 @@
+import SwiftUI
+
+enum Preferences {
+    static let theme = "theme"
+    static let changeColors = "changeColors"
+    static let recents = "recentRepositories"
+    /// Points added to the font size of the theme.
+    static let fontSizeChange = "fontSizeChange"
+
+    static func changeFontSize(by step: Double) {
+        let change = UserDefaults.standard.double(forKey: fontSizeChange) + step
+        UserDefaults.standard.set(min(max(change, -6), 30), forKey: fontSizeChange)
+    }
+}
+
+struct LocalRevApp: App {
+    @NSApplicationDelegateAdaptor private var delegate: AppDelegate
+
+    var body: some Scene {
+        // The windows belong to the delegate, because Claude Code opens them from outside any view.
+        Settings { SettingsView() }
+            .commands {
+                CommandGroup(replacing: .newItem) {
+                    Button("Open Repository…") { delegate.chooseRepository() }.keyboardShortcut("o")
+                }
+                CommandGroup(before: .toolbar) {
+                    Button("Increase Font Size") { Preferences.changeFontSize(by: 1) }.keyboardShortcut("+")
+                    Button("Decrease Font Size") { Preferences.changeFontSize(by: -1) }.keyboardShortcut("-")
+                    Button("Reset Font Size") { UserDefaults.standard.set(0.0, forKey: Preferences.fontSizeChange) }
+                        .keyboardShortcut("0")
+                    Divider()
+                }
+                CommandMenu("Review") {
+                    Button("Next Change") { delegate.activeModel?.moveToChange?(1) }
+                        .keyboardShortcut(.downArrow, modifiers: [.control, .command])
+                    Button("Previous Change") { delegate.activeModel?.moveToChange?(-1) }
+                        .keyboardShortcut(.upArrow, modifiers: [.control, .command])
+                    Button("Next File") { delegate.selectFile(1) }
+                        .keyboardShortcut(.downArrow, modifiers: [.option, .command])
+                    Button("Previous File") { delegate.selectFile(-1) }
+                        .keyboardShortcut(.upArrow, modifiers: [.option, .command])
+                    Divider()
+                    Button("Refresh") { delegate.activeModel?.refresh() }.keyboardShortcut("r")
+                    Button("Send Banked Comments") { delegate.sendBanked() }
+                        .keyboardShortcut("s", modifiers: [.command, .shift])
+                }
+            }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private var models: [NSWindow: ReviewModel] = [:]
+    private var welcomeWindow: NSWindow?
+    private var requestWatcher: FileWatcher?
+
+    var activeModel: ReviewModel? { (NSApp.keyWindow ?? NSApp.mainWindow).flatMap { models[$0] } }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        ReviewStore.makeDirectory(ReviewStore.openRequests)
+        requestWatcher = FileWatcher(ReviewStore.openRequests.path, latency: 0.02) { [weak self] _ in self?.openRequested() }
+        // On many keyboards plus is Shift and =, and people press ⌘= for it.
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            guard modifiers == .command, event.charactersIgnoringModifiers == "=" else { return event }
+            Preferences.changeFontSize(by: 1)
+            return nil
+        }
+        if !openRequested() { showWelcome() }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
+
+    func applicationWillTerminate(_ notification: Notification) { models.values.forEach { $0.stop() } }
+
+    func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !openRequested(), !hasVisibleWindows { showWelcome() }
+        return true
+    }
+
+    /// A folder dropped on the app's icon.
+    func application(_ application: NSApplication, open urls: [URL]) { urls.forEach { open($0.path) } }
+
+    @discardableResult private func openRequested() -> Bool {
+        let roots = ReviewStore.takeOpenRequests()
+        roots.forEach { openWindow(root: $0, byClaude: true) }
+        return !roots.isEmpty
+    }
+
+    // MARK: Windows
+
+    func chooseRepository() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.message = "Choose a git repository to review"
+        if panel.runModal() == .OK, let url = panel.url { open(url.path) }
+    }
+
+    func open(_ directory: String) {
+        if let root = Git.root(of: directory) {
+            openWindow(root: root, byClaude: false)
+        } else {
+            let alert = NSAlert()
+            alert.messageText = "“\((directory as NSString).lastPathComponent)” is not in a git repository."
+            alert.runModal()
+        }
+    }
+
+    private func openWindow(root: String, byClaude: Bool) {
+        welcomeWindow?.close()
+        NSApp.activate()
+        if let window = models.first(where: { $0.value.root == root })?.key {
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let recents = UserDefaults.standard.stringArray(forKey: Preferences.recents) ?? []
+        UserDefaults.standard.set(Array(([root] + recents.filter { $0 != root }).prefix(10)), forKey: Preferences.recents)
+
+        let model = ReviewModel(root: root)
+        let window = makeWindow(ReviewView(model: model), style: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView])
+        window.toolbarStyle = .unified
+        let screen = window.screen ?? NSScreen.main
+        if !window.setFrameUsingName("Review") {
+            let size = screen?.visibleFrame.size ?? CGSize(width: 1440, height: 900)
+            window.setContentSize(CGSize(width: min(size.width * 0.85, 1900), height: size.height * 0.85))
+            window.center()
+        }
+        window.setFrameAutosaveName("Review")
+        models[window] = model
+        model.start(byClaude: byClaude)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func showWelcome() {
+        let window = welcomeWindow ?? makeWindow(
+            WelcomeView(open: { [weak self] in self?.open($0) }, choose: { [weak self] in self?.chooseRepository() }),
+            style: [.titled, .closable])
+        window.title = "LocalRev"
+        welcomeWindow = window
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+    }
+
+    private func makeWindow(_ view: some View, style: NSWindow.StyleMask) -> NSWindow {
+        let controller = NSHostingController(rootView: view)
+        controller.sceneBridgingOptions = [.toolbars, .title]
+        let window = NSWindow(contentViewController: controller)
+        window.styleMask = style
+        window.isReleasedWhenClosed = false
+        window.tabbingMode = .disallowed
+        window.delegate = self
+        return window
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        models.removeValue(forKey: window)?.stop()
+        if window == welcomeWindow { welcomeWindow = nil }
+    }
+
+    // MARK: Menu commands
+
+    func selectFile(_ step: Int) {
+        guard let model = activeModel, let index = model.files.firstIndex(where: { $0.path == model.selectedPath }),
+              model.files.indices.contains(index + step) else { return }
+        model.selectedPath = model.files[index + step].path
+    }
+
+    func sendBanked() {
+        guard let model = activeModel, model.connection != .none else { return NSSound.beep() }
+        model.sendBanked()
+    }
+}
+
+private struct WelcomeView: View {
+    var open: (String) -> Void
+    var choose: () -> Void
+
+    private var recents: [String] {
+        (UserDefaults.standard.stringArray(forKey: Preferences.recents) ?? []).filter { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Review local changes").font(.title2.weight(.semibold))
+                Text("Open a repository here, or run /\(SlashCommand.name) in Claude Code.").foregroundStyle(.secondary)
+            }
+            if !recents.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(recents, id: \.self) { path in
+                        Button { open(path) } label: {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text((path as NSString).lastPathComponent)
+                                Text((path as NSString).abbreviatingWithTildeInPath).font(.caption).foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 5)
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            Button("Open Repository…", action: choose).buttonStyle(.borderedProminent).controlSize(.large)
+        }
+        .padding(24)
+        .frame(width: 420, alignment: .leading)
+        .dropDestination(for: URL.self) { urls, _ in
+            urls.forEach { open($0.path) }
+            return !urls.isEmpty
+        }
+    }
+}
+
+private struct SettingsView: View {
+    @AppStorage(Preferences.theme) private var theme = Theme.matchXcode
+    @AppStorage(Preferences.changeColors) private var changeColors = ChangeColors.xcode
+    @State private var installResult: String?
+
+    var body: some View {
+        Form {
+            Picker("Theme", selection: $theme) {
+                Text("Same as Xcode").tag(Theme.matchXcode)
+                Divider()
+                ForEach(Theme.files().keys.sorted(), id: \.self) { Text($0) }
+            }
+            Picker("Changes", selection: $changeColors) {
+                ForEach(ChangeColors.allCases, id: \.self) { Text($0.title) }
+            }
+            LabeledContent("Claude Code") {
+                VStack(alignment: .leading) {
+                    Button("Install /\(SlashCommand.name)") {
+                        do {
+                            installResult = "Installed in \((try SlashCommand.install().path as NSString).abbreviatingWithTildeInPath)"
+                        } catch {
+                            installResult = error.localizedDescription
+                        }
+                    }
+                    if let installResult { Text(installResult).font(.caption).foregroundStyle(.secondary) }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 480)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
