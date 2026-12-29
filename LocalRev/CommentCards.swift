@@ -10,7 +10,7 @@ struct DraftCard: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 if let number = draft.number { NumberBadge(number: number, status: .banked) }
-                FileNameLabel(model: model, path: draft.path, side: draft.side, line: draft.line)
+                FileNameLabel(model: model, reference: draft)
             }
             GrowingEditor(text: $draft.text, prompt: "Ask for a change or an explanation",
                           onBank: bank, onSend: send)
@@ -54,7 +54,7 @@ struct CommentCard: View {
                 .frame(width: 12)
                 .help(isCollapsed ? "Show this comment" : "Show only the title of this comment")
                 NumberBadge(number: comment.number, status: comment.status)
-                FileNameLabel(model: model, path: comment.path, side: comment.side, line: comment.line)
+                FileNameLabel(model: model, reference: comment)
                 Text(comment.status.title).font(.callout).foregroundStyle(.secondary).lineLimit(1)
                 if comment.isAwaitingAnswer, model.connection != .none {
                     ProgressView().controlSize(.small).accessibilityLabel("Waiting for Claude's answer")
@@ -136,20 +136,18 @@ private struct ConversationView: View {
     }
 }
 
-/// The file and line a comment is about.
+/// The file and the lines a comment is about.
 private struct FileNameLabel: View {
     var model: ReviewModel
-    var path: String
-    var side: DiffSide
-    var line: Int
+    var reference: any CodeReference
 
     var body: some View {
-        Text("\((path as NSString).lastPathComponent):\(String(line))")
+        Text(reference.fileLabel)
             .font(.callout.weight(.semibold))
             .foregroundStyle(.secondary)
             .lineLimit(1)
             .truncationMode(.middle)
-            .opensInEditor(model, path: path, line: side == .new ? line : nil)
+            .opensInEditor(model, path: reference.path, line: reference.side == .new ? reference.line : nil)
     }
 }
 
