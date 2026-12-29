@@ -26,6 +26,21 @@ final class KeyWindow: NSWindow {
             isARepeat: false, keyCode: 36)!)
     }
 
+    /// Presses the plus button of a line, moves over other lines, and lets go on the last one. Lines are 1-based.
+    private func drag(_ canvas: DiffCanvas, from start: Int, to lines: [Int]) throws {
+        let window = try #require(canvas.window)
+        func send(_ type: NSEvent.EventType, _ line: Int) throws {
+            let y = canvas.diffLayout.new.top(of: line - 1) + 10 - canvas.scroll
+            window.sendEvent(try #require(NSEvent.mouseEvent(
+                with: type, location: canvas.convert(CGPoint(x: 45, y: y), to: nil), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: 1)))
+        }
+        try send(.leftMouseDown, start)
+        for line in lines { try send(.leftMouseDragged, line) }
+        try send(.leftMouseUp, lines.last ?? start)
+    }
+
     @Test func commentsGoOutAndAnswersComeBack() async throws {
         let folder = URL.temporaryDirectory.appending(path: "LocalRevWindow-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -90,10 +105,7 @@ final class KeyWindow: NSWindow {
         model.reveal?(.new, 1)
 
         // The plus button of line 3.
-        let point = canvas.convert(CGPoint(x: 45, y: canvas.diffLayout.new.top(of: 2) + 10), to: nil)
-        window.sendEvent(try #require(NSEvent.mouseEvent(
-            with: .leftMouseDown, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
+        try drag(canvas, from: 3, to: [3])
         let draft = try #require(model.drafts.first)
 
         let saved = UserDefaults.standard.double(forKey: Preferences.fontSizeChange)
@@ -113,7 +125,7 @@ final class KeyWindow: NSWindow {
         #expect(press(.command, in: window))
         await waitUntil { model.drafts.isEmpty }
         #expect(model.bankedComments.map(\.number) == [1])
-        model.startDraft(side: .new, line: 9)
+        model.startDraft(side: .new, lines: 9...9)
         try #require(model.drafts.first).text = "Rename this"
         model.bank(try #require(model.drafts.first))
         #expect(model.bankedComments.map(\.number) == [1, 2])
@@ -147,12 +159,35 @@ final class KeyWindow: NSWindow {
         #expect(model.review.comments[1].thread.last?.text == "Yes.")
         #expect(model.review.comments[1].status == .answered)
 
-        model.startDraft(side: .new, line: 5)
+        model.startDraft(side: .new, lines: 5...5)
         try #require(model.drafts.first).text = "And this?"
         await waitUntil { window.firstResponder is NSTextView }
         #expect(press([.command, .shift], in: window))
         await waitUntil { model.drafts.isEmpty }
         #expect(store.claimBatches().flatMap(\.items).map(\.text) == ["And this?"])
+
+        // A range, dragged up from its last line, past its first one and back.
+        for comment in model.review.comments { model.remove(comment.number) }
+        await waitUntil { canvas.diffLayout.new.inserts.isEmpty }
+        model.reveal?(.new, 1)
+        try drag(canvas, from: 9, to: [7, 5, 6])
+        let range = try #require(model.drafts.first)
+        #expect(model.drafts.count == 1)
+        #expect(range.lines == 6...9)
+        #expect(range.codeLines.first == "let value5 = 5")
+        // Its box is below the last line.
+        await waitUntil { !canvas.diffLayout.new.inserts.isEmpty }
+        #expect(canvas.diffLayout.new.inserts.map(\.line) == [8])
+        range.text = "Use a loop"
+        model.bank(range)
+        #expect(model.bankedComments.map(\.fileLabel) == ["a.swift:6-9"])
+
+        // Edits above the range and inside it, right before it is sent.
+        var edited = ["// newer", "// new"] + lines
+        edited[8] = "let seven = 7"
+        try edited.joined(separator: "\n").write(to: folder.appending(path: "a.swift"), atomically: true, encoding: .utf8)
+        model.sendBanked()
+        #expect(store.claimBatches().flatMap(\.items).map(\.lines) == [7...10])
     }
 
     @Test func keepsAVisitedFileThroughRefreshesAndDrafts() async throws {
@@ -204,7 +239,7 @@ final class KeyWindow: NSWindow {
 
         model.go(to: outside, from: stays)
         await waitUntil { model.diff?.file.path == "Outside.swift" }
-        model.startDraft(side: .new, line: 1)
+        model.startDraft(side: .new, lines: 1...1)
         try #require(model.drafts.first).text = "Why?"
         model.goBack()
         #expect(model.files.contains { $0.path == "Outside.swift" })

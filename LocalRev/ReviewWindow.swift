@@ -262,7 +262,7 @@ private struct CommentList: View {
                                 NumberBadge(number: comment.number, status: comment.status)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(comment.thread.first?.text ?? "").lineLimit(1)
-                                    Text("\((comment.path as NSString).lastPathComponent):\(comment.line)")
+                                    Text(comment.fileLabel)
                                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                 }
                                 Spacer(minLength: 0)

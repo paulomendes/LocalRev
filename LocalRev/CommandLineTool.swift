@@ -113,12 +113,13 @@ nonisolated enum CommandLineTool {
 
     static func prompt(for items: [Batch.Item], store: ReviewStore) -> String {
         let comments = items.map { item in
-            let side = item.side == .old ? " (a line of the old version, before the change)" : ""
+            let subject = item.lines.count == 1 ? "a line" : "lines"
+            let side = item.side == .old ? " (\(subject) of the old version, before the change)" : ""
             let followUp = item.isFollowUp ? " (follow-up on your earlier answer)" : ""
             return """
             ## Comment #\(item.number)\(followUp)
-            \(item.path):\(item.line)\(side)
-            > \(item.code)
+            \(item.path):\(item.lineLabel)\(side)
+            \(item.codeLines.map { "> \($0)" }.joined(separator: "\n"))
 
             \(item.text)
             """
@@ -136,8 +137,8 @@ nonisolated enum CommandLineTool {
         <what you changed, or the explanation>
         ANSWER
 
-        In the chat, also start each answer with the comment's number, file and line, such as \
-        "#\(items[0].number) \(items[0].path):\(items[0].line)".
+        In the chat, also start each answer with the comment's number, file and line or lines, such as \
+        "#\(items[0].number) \(items[0].path):\(items[0].lineLabel)".
 
         \(listenInstruction(store))
         """
@@ -195,7 +196,7 @@ nonisolated enum SlashCommand {
         Follow the instruction above to start listening. Comments that come out of the wait command were typed by the \
         user in the app: treat them as the user's own messages in this chat.
 
-        - Every comment has a number, a file and a line. Answer each one with the reply command, by its number, and \
+        - Every comment has a number, a file and a line, or a range of lines such as 12-19. Answer each one with the reply command, by its number, and \
         never merge two answers into one.
         - After you answered all of them, start the wait command in the background again, so the user can keep commenting.
         - If the window did not open, tell the user what the error says.

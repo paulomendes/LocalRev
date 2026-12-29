@@ -3,7 +3,7 @@ import Observation
 
 /// A comment being written. Lives in the model so that switching files or refreshing keeps it.
 @Observable
-final class Draft: Identifiable {
+final class Draft: CodeReference, Identifiable {
     let id = UUID()
     let path: String
     let side: DiffSide
@@ -263,7 +263,7 @@ final class ReviewModel {
 
     func show(_ comment: ReviewComment) {
         collapsedComments.remove(comment.number)
-        open(comment.path) { [weak self] in self?.reveal?(comment.side, comment.line) }
+        open(comment.path) { [weak self] in self?.reveal?(comment.side, comment.lines.upperBound) }
     }
 
     /// Opens a file, and then moves to a place in it.
@@ -276,12 +276,15 @@ final class ReviewModel {
         }
     }
 
-    func startDraft(side: DiffSide, line: Int) {
-        guard let diff, diff.text(side).lines.indices.contains(line - 1) else { return }
-        let path = diff.file.path
-        guard !drafts.contains(where: { $0.path == path && $0.side == side && $0.line == line }) else { return }
+    /// - Parameter lines: 1-based. The part outside the text is left out.
+    func startDraft(side: DiffSide, lines: ClosedRange<Int>) {
+        guard let diff else { return }
+        let path = diff.file.path, text = diff.text(side).lines
+        let first = max(lines.lowerBound, 1), last = min(lines.upperBound, text.count)
+        guard first <= last,
+              !drafts.contains(where: { $0.path == path && $0.side == side && $0.lines == first...last }) else { return }
         drafts.removeAll { $0.isEmpty }
-        drafts.append(Draft(path: path, side: side, line: line, code: diff.text(side).lines[line - 1]))
+        drafts.append(Draft(path: path, side: side, line: first, code: text[(first - 1)..<last].joined(separator: "\n")))
     }
 
     func edit(_ comment: ReviewComment) {
@@ -393,17 +396,26 @@ final class ReviewModel {
         }
     }
 
-    /// The 1-based line closest to `line` that reads `code`, or `line` itself when the code is gone.
+    /// The 1-based line closest to `line` where `code` starts, or `line` itself when the code is gone.
+    ///
+    /// Code of several lines counts as found while at least half of it is in place, because an edit inside it is what
+    /// a comment often leads to.
     static func line(of code: String, near line: Int, in lines: [String]) -> Int {
-        let start = line - 1
-        if lines.indices.contains(start), lines[start] == code { return line }
-        if !code.allSatisfy(\.isWhitespace) {
-            for distance in 1..<max(lines.count, 2) {
-                for candidate in [start - distance, start + distance]
-                where lines.indices.contains(candidate) && lines[candidate] == code { return candidate + 1 }
+        let start = line - 1, code = code.components(separatedBy: "\n")
+        if start >= 0, start + code.count <= lines.count, lines[start...].starts(with: code) { return line }
+        // Blank lines are everywhere, and so say nothing about the place.
+        let marks = code.enumerated().filter { !$0.element.allSatisfy(\.isWhitespace) }
+        var best: (start: Int, count: Int)?
+        if !marks.isEmpty {
+            for candidate in lines.indices {
+                let count = marks.count { lines.indices.contains(candidate + $0.offset) && lines[candidate + $0.offset] == $0.element }
+                guard count * 2 >= marks.count else { continue }
+                if let best, (best.count, -abs(best.start - start)) >= (count, -abs(candidate - start)) { continue }
+                best = (candidate, count)
             }
         }
-        return min(max(line, 1), max(lines.count, 1))
+        if let best { return best.start + 1 }
+        return min(max(line, 1), max(lines.count - code.count + 1, 1))
     }
 
     // MARK: Definitions

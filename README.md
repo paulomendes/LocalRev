@@ -3,7 +3,8 @@
 Review what Claude Code changed on your Mac, before you push anything.
 
 LocalRev is a native macOS app that shows the changes of a local git repository side by side, like Xcode does. Comment on
-a line, and the comment goes straight to your open Claude Code session. Claude's answer shows up under that line.
+a line or a range of lines, and the comment goes straight to your open Claude Code session. Claude's answer shows up right
+below.
 
 ![LocalRev showing a side-by-side diff with three numbered comments](screenshot.png)
 
@@ -16,7 +17,7 @@ a line, and the comment goes straight to your open Claude Code session. Claude's
 - Goes to the definition of a function, type or variable, also in files that did not change.
 - Finds text in the open file or in every changed file.
 - Marks files as viewed, like GitHub, and takes the mark away when a file changes again.
-- Numbers every comment and sends its file and line along, so each answer lands in the right place.
+- Numbers every comment and sends its file and line, or range of lines, along, so each answer lands in the right place.
 - Sends a comment right away, or banks it so you can send all of them together at the end.
 - Works without Claude Code too, as a plain diff viewer.
 
@@ -51,7 +52,8 @@ To update, run `git pull`, then repeat steps 2 and 3.
 ## Use it with Claude Code
 
 1. In a session inside a git repository, run `/local-rev`. The review window opens on that repository.
-2. Hover a line and press its plus button. Ask for a change or an explanation.
+2. Hover a line and press its plus button, or drag the button over several lines to comment on all of them. Ask for a
+   change or an explanation.
 3. Press **Send to Claude Code** to send that comment now, or **Bank It** to keep it for later. The button at the top right
    sends everything you banked.
 4. Claude answers under each comment, by its number. Press **Reply** to continue the conversation.
