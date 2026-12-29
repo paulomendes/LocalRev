@@ -716,7 +716,9 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
 
     override func mouseDragged(with event: NSEvent) {
         if let picked {
-            self.picked?.head = nearestLine(at: convert(event.locationInWindow, from: nil), on: picked.side)
+            let y = convert(event.locationInWindow, from: nil).y + offset(picked.side)
+            // Going past a fold takes its lines too, and the draft then shows them.
+            self.picked?.head = diffLayout.side(picked.side).line(nearest: y, from: picked.anchor)
             scrollView?.documentView?.autoscroll(with: event)
             needsDisplay = true
             return
@@ -734,12 +736,6 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
         needsDisplay = true
         model.startDraft(side: picked.side, lines: min(picked.anchor, picked.head) + 1...max(picked.anchor, picked.head) + 1, in: diff)
         updateHover()
-    }
-
-    /// The line at a point, the one above it in the room for comments, and the first or the last one outside the text.
-    private func nearestLine(at point: CGPoint, on side: DiffSide) -> Int {
-        let layout = diffLayout.side(side), y = point.y + offset(side)
-        return layout.line(at: y) ?? max(layout.firstLine(below: y) - 1, 0)
     }
 
     override func scrollWheel(with event: NSEvent) {

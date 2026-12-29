@@ -141,6 +141,16 @@ struct DiffLayout {
             return visibleLine(from: line)
         }
 
+        /// The line at a height for a range that starts at `anchor`: the one above in the room for comments, and the first
+        /// or the last one outside the text. On a fold, the range ends before the lines that are left out.
+        func line(nearest y: CGFloat, from anchor: Int) -> Int {
+            let index = lastRun { $0.y <= y }, run = runs[index]
+            let end = index + 1 < runs.count ? runs[index + 1].line : lineCount
+            let line = run.isFold ? run.line : min(run.line + max(Int((y - run.y) / lineHeight), 0), max(end - 1, 0))
+            guard let fold = fold(around: line) else { return line }
+            return fold.lowerBound > anchor ? fold.lowerBound - 1 : fold.upperBound
+        }
+
         private func fold(around line: Int) -> Range<Int>? {
             var low = 0, high = folds.count
             while low < high {

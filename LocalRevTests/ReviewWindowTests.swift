@@ -298,6 +298,16 @@ final class KeyWindow: NSWindow {
         #expect(layout.new.height == layout.old.height)
         #expect(layout.height < 12 * first.lineHeight)
 
+        // A range that ends on the row of a fold leaves out the lines behind it, and one that goes past it shows them.
+        try drag(first, from: 102, to: [103, 104])
+        #expect(model.drafts.map(\.lines) == [102...103])
+        model.drafts.first.map(model.discard)
+        await waitUntil { first.diffLayout.new.inserts.isEmpty }
+        try drag(first, from: 98, to: [97, 50])
+        #expect(model.drafts.map(\.lines) == [97...98])
+        model.drafts.first.map(model.discard)
+        await waitUntil { first.diffLayout.new.inserts.isEmpty }
+
         // A reviewed file collapses, and so does one that the user closes.
         model.setReviewed(true, try file("a.txt"))
         await waitUntil { canvas("a.txt") == nil }
@@ -306,6 +316,26 @@ final class KeyWindow: NSWindow {
         model.setCollapsed(true, try file("b.txt"))
         await waitUntil { canvas("a.txt") != nil && canvas("b.txt") == nil }
         #expect(canvas("a.txt") != nil && canvas("b.txt") == nil)
+
+        // Closed again after another look, it is collapsed only because of its mark.
+        model.setCollapsed(true, try file("a.txt"))
+        #expect(model.isCollapsed(try file("a.txt")))
+
+        // The next match can be in another file, also in a collapsed one.
+        model.search.openField()
+        model.search.look(for: "hundred", jumps: false)
+        await waitUntil { model.search.results.count == 3 }
+        for path in ["a.txt", "b.txt", "c.txt", "a.txt"] {
+            model.search.step(1)
+            #expect(model.selectedPath == path)
+            await waitUntil { canvas(path)?.currentMatch?.line == 99 }
+            #expect(canvas(path)?.currentMatch?.line == 99)
+        }
+        model.search.step(-1)
+        #expect(model.selectedPath == "c.txt")
+        model.search.closeAllField()
+        model.setCollapsed(true, try file("a.txt"))
+        model.setCollapsed(true, try file("b.txt"))
 
         // A place in a collapsed file that is left out.
         model.go(to: Definition(path: "b.txt", place: TextPlace(side: .new, line: 19, range: NSRange(location: 0, length: 1))),
@@ -321,6 +351,29 @@ final class KeyWindow: NSWindow {
         model.startDraft(side: .new, lines: 101...101, in: try #require(model.diffs["c.txt"]))
         #expect(model.drafts.map(\.path) == ["c.txt"])
         model.drafts.first.map(model.discard)
+
+        // A reply that is being written stays when the tab changes.
+        func editors(in view: NSView? = window.contentView) -> [String] {
+            guard let view, !view.isHidden else { return [] }
+            return (view as? NSTextView).map { [$0.string] } ?? view.subviews.flatMap { editors(in: $0) }
+        }
+        model.startDraft(side: .new, lines: 101...101, in: try #require(model.diffs["b.txt"]))
+        try #require(model.drafts.first).text = "Why?"
+        model.bank(try #require(model.drafts.first))
+        let number = try #require(model.review.comments.first).number
+        model.replies[number] = "Because"
+        model.show(try #require(model.review.comments.first))
+        await waitUntil { editors().contains("Because") }
+        #expect(editors().contains("Because"))
+        model.openTab("b.txt")
+        await waitUntil { canvases().map(\.diffLayout.isAligned) == [false] && editors().contains("Because") }
+        #expect(editors().contains("Because"))
+        model.activate(.all)
+        await waitUntil { canvases().count >= 2 && editors().contains("Because") }
+        #expect(editors().contains("Because"))
+        model.remove(number)
+        #expect(model.replies.isEmpty)
+        model.closeTab("b.txt")
 
         // A tab with the changes first, then the whole file, and then the list where it was.
         let listPosition = try #require(model.listPosition)
@@ -349,6 +402,7 @@ final class KeyWindow: NSWindow {
         try "a 1\n".write(to: folder.appending(path: "a.txt"), atomically: true, encoding: .utf8)
         await waitUntil { model.diffs["a.txt"]?.new.lines == ["a 1"] }
         #expect(!model.isReviewed(try file("a.txt")))
+        #expect(!model.isCollapsed(try file("a.txt")))
     }
 
     @Test func marksFilesAsReviewedUntilTheyChange() async throws {

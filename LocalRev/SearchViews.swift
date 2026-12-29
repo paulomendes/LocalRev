@@ -39,14 +39,13 @@ struct FindBar: View {
 /// Takes the place of the file list while the user searches every file of the change.
 struct SearchResultsList: View {
     var model: ReviewModel
-    @State private var selection: FileSearchResult.Line.ID?
     @FocusState private var isFocused: Bool
     private var search: DiffSearch { model.search }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                SearchField(prompt: "Search all changed files", search: search, jumps: false, step: selectResult,
+                SearchField(prompt: "Search all changed files", search: search, jumps: false, step: search.stepInResults,
                             close: search.closeAllField)
                     .focused($isFocused)
                 Button("Close Search", systemImage: "xmark") { search.closeAllField() }
@@ -61,7 +60,7 @@ struct SearchResultsList: View {
             }
             .padding(.horizontal, 12)
 
-            List(selection: $selection) {
+            List(selection: Binding { search.selectedResult } set: { $0.map(search.showResult) }) {
                 ForEach(search.results) { result in
                     Section {
                         ForEach(result.lines) { ResultRow(line: $0) }
@@ -74,16 +73,6 @@ struct SearchResultsList: View {
         }
         .padding(.top, 8)
         .onChange(of: search.allFieldRequests, initial: true) { isFocused = true }
-        .onChange(of: selection) {
-            if let line = search.results.lazy.flatMap(\.lines).first(where: { $0.id == selection }) { search.show(line) }
-        }
-    }
-
-    private func selectResult(_ step: Int) {
-        let ids = search.results.flatMap { $0.lines.map(\.id) }
-        guard !ids.isEmpty else { return NSSound.beep() }
-        let index = selection.flatMap(ids.firstIndex).map { ($0 + step + ids.count) % ids.count }
-        selection = ids[index ?? (step > 0 ? 0 : ids.count - 1)]
     }
 
     private var summary: String {

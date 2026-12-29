@@ -96,6 +96,8 @@ final class DiffSearch {
     private var current: Location?
 
     private(set) var results: [FileSearchResult] = []
+    /// The line in the results that the user is at.
+    private(set) var selectedResult: FileSearchResult.Line.ID?
     /// Set when there were more results than the list shows.
     private(set) var hasMoreResults = false
     private(set) var isSearching = false
@@ -142,7 +144,12 @@ final class DiffSearch {
         searchAll()
     }
 
+    /// Goes to the next or the previous match, in the list of all files also to one in another file.
     func step(_ step: Int) {
+        if model.tab == .all { stepInResults(step) } else { stepInFile(step) }
+    }
+
+    private func stepInFile(_ step: Int) {
         guard let path = model.diff?.file.path, !matches.isEmpty else { return NSSound.beep() }
         let index = currentIndex.map { ($0 + step + matches.count) % matches.count } ?? (step > 0 ? 0 : matches.count - 1)
         current = Location(path: path, match: matches[index])
@@ -187,12 +194,29 @@ final class DiffSearch {
 
     func closeAllField() {
         isSearchingAll = false
+        selectedResult = nil
         searchAll()
         if !isFindingInFile { matches = [] }
     }
 
+    func stepInResults(_ step: Int) {
+        // The text may come from a search in one file. This shows where else it is.
+        if !isSearchingAll, !highlightedTerm.isEmpty { return openAllField() }
+        let lines = results.flatMap(\.lines)
+        guard !lines.isEmpty else { return NSSound.beep() }
+        let index = lines.firstIndex { $0.id == selectedResult }.map { ($0 + step + lines.count) % lines.count }
+        let line = lines[index ?? (step > 0 ? 0 : lines.count - 1)]
+        // With a single result, the user may be there already.
+        if line.id != selectedResult || current?.path != line.id.path { show(line) }
+    }
+
+    func showResult(_ id: FileSearchResult.Line.ID) {
+        if let line = results.lazy.flatMap(\.lines).first(where: { $0.id == id }) { show(line) }
+    }
+
     func show(_ line: FileSearchResult.Line) {
         guard let match = line.matches.first else { return }
+        selectedResult = line.id
         current = Location(path: line.id.path, match: match)
         model.choose(line.id.path, expands: true)
     }

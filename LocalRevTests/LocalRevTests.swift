@@ -184,6 +184,21 @@ struct DiffLayoutTests {
         #expect(side.isHidden(29) && !side.isHidden(30))
     }
 
+    @Test func endsAPickedRangeBeforeLeftOutLines() {
+        // Lines 0-9 and 20-29 are left out, and line 12 has a comment.
+        let side = DiffLayout.Side(
+            lineCount: 30, lineHeight: 10, inserts: [.init(line: 12, height: 50)], folds: [0..<10, 20..<30], foldHeight: 14)
+        #expect(side.line(nearest: side.top(of: 15) + 5, from: 11) == 15)
+        #expect(side.line(nearest: side.top(of: 13) - 20, from: 11) == 12)
+        #expect(side.line(nearest: side.top(of: 20) + 5, from: 15) == 19)
+        #expect(side.line(nearest: side.height + 100, from: 15) == 19)
+        #expect(side.line(nearest: 5, from: 15) == 10)
+        #expect(side.line(nearest: -100, from: 15) == 10)
+        // Past a fold, from the first line above the last one.
+        let inner = DiffLayout.Side(lineCount: 30, lineHeight: 10, inserts: [], folds: [10..<20], foldHeight: 14)
+        #expect(inner.line(nearest: inner.top(of: 25) + 5, from: 5) == 25)
+    }
+
     @Test func keepsEqualCodeSideBySide() {
         let layout = DiffLayout(
             blocks: [
@@ -296,6 +311,30 @@ struct HighlighterTests {
         }
     }
 
+    @Test func listsAFileOnceThatIsOnDiskButNotInTheIndex() throws {
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try shell("""
+        git init -q -b main
+        printf '1\\n2\\n3\\n' > edited.txt; echo same > same.txt; printf 'a\\nb\\nc\\nd\\n' > moved.txt
+        git add .; git commit -qm one; git checkout -qb feature
+        git rm -q --cached edited.txt same.txt; printf '1\\nTWO\\n3\\n4\\n' > edited.txt
+        git mv moved.txt new.txt; printf 'a\\nb\\nc\\n' > moved.txt
+        """)
+        let git = Git(root: folder.path)
+        for scope in [ReviewScope.uncommitted, .branch(base: "main")] {
+            let base = git.baseCommit(for: scope), files = git.changedFiles(since: base)
+            #expect(files.map(\.path) == ["edited.txt", "moved.txt", "new.txt", "same.txt"])
+            #expect(files.map(\.status) == [.modified, .modified, .renamed, .modified])
+            #expect(files.map(\.additions) == [2, 0, 0, 0])
+            #expect(files.map(\.deletions) == [1, 1, 0, 0])
+            let diffs = files.map { FileDiff.loadText($0, base: base, git: git) }
+            #expect(diffs.map(\.notice) == [nil, nil, nil, nil])
+            #expect(diffs.map { $0.blocks.count(where: \.isChange) } == [2, 1, 0, 0])
+            // The same once the deletion is in a commit.
+            try shell("git commit -q --allow-empty -m two")
+        }
+    }
+
     @Test func fingerprintsFollowTheChangeOfEachFile() throws {
         defer { try? FileManager.default.removeItem(at: folder) }
         try shell("""
@@ -306,11 +345,7 @@ struct HighlighterTests {
         """)
         let git = Git(root: folder.path)
         func fingerprints(_ scope: ReviewScope = .branch(base: "main")) -> [String: String] {
-            // A file that comes back after its deletion was committed is listed as deleted and as added.
-            Dictionary(git.changedFiles(since: git.baseCommit(for: scope)).map { ($0.path, $0.fingerprint ?? "") }) {
-                #expect($0 == $1)
-                return $1
-            }
+            Dictionary(uniqueKeysWithValues: git.changedFiles(since: git.baseCommit(for: scope)).map { ($0.path, $0.fingerprint ?? "") })
         }
         let before = fingerprints()
         #expect(before.keys.sorted() == ["a.txt", "b.txt", "gone.txt", "link", "new.txt"])

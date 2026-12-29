@@ -62,6 +62,8 @@ final class ReviewModel {
     var diff: FileDiff? { selectedPath.flatMap { diffs[$0] } }
     private(set) var review: Review
     private(set) var drafts: [Draft] = []
+    /// Replies to Claude being written, by the number of their comment. Here for the same reason as the drafts.
+    var replies: [Int: String] = [:]
     private(set) var connection = Connection.none
     /// Numbers of the comments that show only their title.
     private(set) var collapsedComments: Set<Int> = []
@@ -101,7 +103,7 @@ final class ReviewModel {
     private var wholeFiles: Set<String> = []
     /// The ids of the folds that the user opened, by path.
     private(set) var unfolded: [String: Set<Int>] = [:]
-    /// What the user chose for a file in the list. The others are collapsed once they are reviewed.
+    /// Files that the user collapsed or expanded, unlike their mark says. The others are collapsed while they are reviewed.
     private var collapseChoices: [String: Bool] = [:]
     @ObservationIgnored private var positions: [String: CGFloat] = [:]
 
@@ -404,10 +406,13 @@ final class ReviewModel {
     /// Whether only the name of a file shows in the list of all files.
     func isCollapsed(_ file: ChangedFile) -> Bool { collapseChoices[file.path] ?? isReviewed(file) }
 
-    func setCollapsed(_ isCollapsed: Bool, _ file: ChangedFile) { collapseChoices[file.path] = isCollapsed }
+    func setCollapsed(_ isCollapsed: Bool, _ file: ChangedFile) {
+        // A choice that only repeats the mark must not outlive it.
+        collapseChoices[file.path] = isCollapsed == isReviewed(file) ? nil : isCollapsed
+    }
 
     func setAllCollapsed(_ isCollapsed: Bool) {
-        for file in files { collapseChoices[file.path] = isCollapsed }
+        for file in files { setCollapsed(isCollapsed, file) }
     }
 
     private func expand(_ path: String) {
@@ -541,6 +546,7 @@ final class ReviewModel {
         review.comments.removeAll { $0.number == number }
         drafts.removeAll { $0.number == number }
         collapsedComments.remove(number)
+        replies[number] = nil
         if review.comments.isEmpty { review.nextNumber = 1 }
         store.save(review)
     }
