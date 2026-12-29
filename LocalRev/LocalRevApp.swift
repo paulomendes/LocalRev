@@ -27,9 +27,14 @@ struct LocalRevApp: App {
                 CommandGroup(replacing: .newItem) {
                     Button("Open Repository…") { delegate.chooseRepository() }.keyboardShortcut("o")
                 }
+                CommandGroup(replacing: .saveItem) {
+                    Button("Close Tab") { delegate.closeTabOrWindow() }.keyboardShortcut("w")
+                    Button("Close Window") { NSApp.keyWindow?.performClose(nil) }
+                        .keyboardShortcut("w", modifiers: [.command, .shift])
+                }
                 CommandGroup(after: .pasteboard) {
                     Divider()
-                    Button("Find in File") { delegate.activeModel?.search.openFileField() }.keyboardShortcut("f")
+                    Button("Find") { delegate.activeModel?.search.openField() }.keyboardShortcut("f")
                     Button("Find in All Changed Files") { delegate.activeModel?.search.openAllField() }
                         .keyboardShortcut("f", modifiers: [.command, .shift])
                     Button("Find Next") { delegate.activeModel?.search.step(1) }.keyboardShortcut("g")
@@ -42,15 +47,26 @@ struct LocalRevApp: App {
                     Button("Reset Font Size") { UserDefaults.standard.set(0.0, forKey: Preferences.fontSizeChange) }
                         .keyboardShortcut("0")
                     Divider()
+                    Button("All Files") { delegate.activeModel?.activate(.all) }.keyboardShortcut("1")
+                    Button("Next Tab") { delegate.activeModel?.moveToTab(1) }
+                        .keyboardShortcut("]", modifiers: [.command, .shift])
+                    Button("Previous Tab") { delegate.activeModel?.moveToTab(-1) }
+                        .keyboardShortcut("[", modifiers: [.command, .shift])
+                    Button("Show Whole File or Only Its Changes") { delegate.activeModel?.toggleWholeFile() }
+                        .keyboardShortcut("e", modifiers: [.command, .shift])
+                    Divider()
+                    Button("Expand All Files") { delegate.activeModel?.setAllCollapsed(false) }
+                    Button("Collapse All Files") { delegate.activeModel?.setAllCollapsed(true) }
+                    Divider()
                 }
                 CommandMenu("Review") {
                     Button("Next Change") { delegate.activeModel?.moveToChange?(1) }
                         .keyboardShortcut(.downArrow, modifiers: [.control, .command])
                     Button("Previous Change") { delegate.activeModel?.moveToChange?(-1) }
                         .keyboardShortcut(.upArrow, modifiers: [.control, .command])
-                    Button("Next File") { delegate.selectFile(1) }
+                    Button("Next File") { delegate.activeModel?.moveToFile(1) }
                         .keyboardShortcut(.downArrow, modifiers: [.option, .command])
-                    Button("Previous File") { delegate.selectFile(-1) }
+                    Button("Previous File") { delegate.activeModel?.moveToFile(-1) }
                         .keyboardShortcut(.upArrow, modifiers: [.option, .command])
                     Divider()
                     Button("Mark File as Viewed or Not Viewed") { delegate.activeModel?.toggleOpenFileReviewed() }
@@ -184,10 +200,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Menu commands
 
-    func selectFile(_ step: Int) {
-        guard let model = activeModel, let index = model.files.firstIndex(where: { $0.path == model.selectedPath }),
-              model.files.indices.contains(index + step) else { return }
-        model.selectedPath = model.files[index + step].path
+    /// ⌘W closes the tab of a file, and the window when there is none in front.
+    func closeTabOrWindow() {
+        if let model = activeModel, case .file(let path) = model.tab {
+            model.closeTab(path)
+        } else {
+            NSApp.keyWindow?.performClose(nil)
+        }
     }
 
     func sendBanked() {

@@ -30,59 +30,87 @@ struct ReviewView: View {
     private func loadTheme() { theme = Theme.current(choice: themeChoice, appearance: NSApp.effectiveAppearance) }
 
     @ViewBuilder private var detail: some View {
-        if let diff = model.diff {
+        if !model.files.isEmpty {
             VStack(spacing: 0) {
-                HStack {
-                    if model.canGoBack || model.canGoForward {
-                        Group {
-                            Button("Go Back", systemImage: "chevron.left") { model.goBack() }
-                                .disabled(!model.canGoBack)
-                                .help("Back to where you were (⌃⌘←)")
-                            Button("Go Forward", systemImage: "chevron.right") { model.goForward() }
-                                .disabled(!model.canGoForward)
-                                .help("Forward (⌃⌘→)")
-                        }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.borderless)
-                    }
-                    Text(diff.file.path)
-                        .opensInEditor(model, path: diff.file.path)
-                    if diff.file.oldPath != diff.file.path { Text("was \(diff.file.oldPath)").foregroundStyle(.secondary) }
-                    Spacer()
-                    Text(model.scope.title).foregroundStyle(.secondary)
-                    if diff.file.fingerprint != nil {
-                        ViewedCheckbox(model: model, file: diff.file, shortcut: " (⇧⌘R)")
-                            .foregroundStyle(model.isReviewed(diff.file) ? AnyShapeStyle(.blue) : AnyShapeStyle(.primary))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
-                            .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
-                            .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary) }
-                    }
-                }
-                .font(.callout)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .padding(.horizontal, 12)
-                .frame(height: 28)
-                .background(.bar)
+                TabStrip(model: model)
                 Divider()
-                if let notice = diff.notice {
-                    ContentUnavailableView(diff.file.name, systemImage: "doc", description: Text(notice))
-                } else {
-                    if model.search.isFindingInFile {
-                        FindBar(search: model.search)
-                        Divider()
-                    }
-                    DiffView(model: model, diff: diff, theme: theme.resized(by: fontSizeChange), changeColors: changeColors,
-                             searchTerm: model.search.highlightedTerm,
-                             currentMatch: model.search.currentMatch(in: diff.file.path))
+                switch model.tab {
+                case .all: allFiles
+                case .file: file
                 }
             }
-        } else if model.isLoading || !model.files.isEmpty {
+        } else if model.isLoading {
             ProgressView()
         } else {
-            ContentUnavailableView("No Changes", systemImage: "checkmark.circle", description: Text(model.scope.title))
+            noChanges
         }
+    }
+
+    private var noChanges: some View {
+        ContentUnavailableView("No Changes", systemImage: "checkmark.circle", description: Text(model.scope.title))
+    }
+
+    @ViewBuilder private var allFiles: some View {
+        let content = AllFilesView.Content(model, theme: theme.resized(by: fontSizeChange), changeColors: changeColors)
+        if content.files.isEmpty {
+            noChanges.frame(maxHeight: .infinity)
+        } else {
+            AllFilesView(model: model, content: content)
+        }
+    }
+
+    @ViewBuilder private var file: some View {
+        if let diff = model.diff {
+            let path = diff.file.path
+            HStack {
+                Text(path)
+                    .opensInEditor(model, path: path)
+                if diff.file.oldPath != path { Text("was \(diff.file.oldPath)").foregroundStyle(.secondary) }
+                Spacer()
+                if model.isInChange(path) {
+                    Picker("Show", selection: Binding { model.showsWholeFile(path) } set: { model.setShowsWholeFile($0, path) }) {
+                        Text("Changes").tag(false)
+                        Text("Whole File").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Show only the changes, or the whole file (⇧⌘E)")
+                }
+                if diff.file.fingerprint != nil {
+                    ViewedBox(model: model, file: diff.file)
+                }
+            }
+            .font(.callout)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .background(.bar)
+            Divider()
+            if let notice = diff.notice {
+                ContentUnavailableView(diff.file.name, systemImage: "doc", description: Text(notice))
+                    .frame(maxHeight: .infinity)
+            } else {
+                if model.search.isFindingInFile {
+                    FindBar(search: model.search)
+                    Divider()
+                }
+                DiffView(model: model, diff: diff, foldsUnchangedLines: !model.showsWholeFile(path),
+                         unfolded: model.unfolded[path] ?? [], theme: theme.resized(by: fontSizeChange), changeColors: changeColors,
+                         searchTerm: model.search.highlightedTerm,
+                         currentMatch: model.search.currentMatch(in: path))
+                    .onChange(of: ColorRequest(id: diff.id, version: model.symbolsVersion), initial: true) { model.color([path]) }
+            }
+        } else {
+            ProgressView().frame(maxHeight: .infinity)
+        }
+    }
+
+    private struct ColorRequest: Equatable {
+        var id: UUID
+        var version: Int
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
@@ -164,14 +192,30 @@ private struct Sidebar: View {
     }
 
     private var fileList: some View {
-        List(selection: Binding { model.selectedPath } set: { if let path = $0 { model.selectedPath = path } }) {
+        List(selection: Binding { model.selectedPath } set: { if let path = $0 { model.choose(path) } }) {
             ForEach(folders, id: \.name) { folder in
                 Section(folder.name.isEmpty ? model.name : folder.name) {
                     ForEach(folder.files) { FileRow(model: model, file: $0, commentCount: model.comments(in: $0.path).count) }
                 }
             }
         }
+        .contextMenu(forSelectionType: String.self, menu: { _ in }, primaryAction: { $0.first.map(model.openTab) })
         .searchable(text: $filter, placement: .sidebar, prompt: "Filter files")
+    }
+}
+
+/// The checkbox with its title and a frame, for the bars above the code.
+struct ViewedBox: View {
+    var model: ReviewModel
+    var file: ChangedFile
+
+    var body: some View {
+        ViewedCheckbox(model: model, file: file, shortcut: " (⇧⌘R)")
+            .foregroundStyle(model.isReviewed(file) ? AnyShapeStyle(.blue) : AnyShapeStyle(.primary))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+            .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary) }
     }
 }
 
@@ -212,13 +256,13 @@ private struct FileRow: View {
             if commentCount > 0 {
                 Label("\(commentCount)", systemImage: "text.bubble").font(.caption).foregroundStyle(.secondary)
             }
-            if file.additions > 0 { Text("+\(file.additions)").foregroundStyle(tint(.green)).font(.caption.monospacedDigit()) }
-            if file.deletions > 0 { Text("−\(file.deletions)").foregroundStyle(tint(.red)).font(.caption.monospacedDigit()) }
+            ChangeCounts(file: file, tint: tint)
             if file.fingerprint != nil {
                 ViewedCheckbox(model: model, file: file).labelsHidden().controlSize(.small)
             }
         }
         .opensInEditor(model, path: file.path) {
+            Button("Open in Tab") { model.openTab(file.path) }
             if file.fingerprint != nil {
                 Button(isReviewed ? "Mark as Not Viewed" : "Mark as Viewed") { model.setReviewed(!isReviewed, file) }
             }

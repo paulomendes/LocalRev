@@ -120,6 +120,9 @@ final class DiffSearch {
 
     // MARK: In the open file
 
+    /// The list of all files is searched as a whole.
+    func openField() { if model.tab == .all { openAllField() } else { openFileField() } }
+
     func openFileField() {
         isFindingInFile = true
         fileFieldRequests += 1
@@ -191,7 +194,7 @@ final class DiffSearch {
     func show(_ line: FileSearchResult.Line) {
         guard let match = line.matches.first else { return }
         current = Location(path: line.id.path, match: match)
-        model.selectedPath = line.id.path
+        model.choose(line.id.path, expands: true)
     }
 
     func changedFilesChanged() {

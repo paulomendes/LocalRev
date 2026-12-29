@@ -1,7 +1,7 @@
 import AppKit
 
 /// The colors and fonts of the code, taken from Xcode.
-struct Theme {
+struct Theme: Equatable {
     var name: String
     var isDark: Bool
     var background: NSColor

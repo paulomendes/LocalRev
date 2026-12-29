@@ -58,21 +58,29 @@ nonisolated struct FileText: Sendable {
 }
 
 nonisolated struct FileDiff: Sendable {
+    /// Another one whenever the text or its colors are not the same.
+    private(set) var id = UUID()
     var file: ChangedFile
     var old = FileText()
     var new = FileText()
     var blocks: [DiffBlock] = []
     /// Shown instead of the text, such as for binary files.
     var notice: String?
+    private(set) var hasColors = false
 
     func text(_ side: DiffSide) -> FileText { side == .new ? new : old }
 
-    static func load(_ file: ChangedFile, base: String, git: Git, symbols: SymbolIndex) -> FileDiff {
-        var diff = loadText(file, base: base, git: git)
+    /// The same text with colors, and with marks on the changed part of each line.
+    func colored(symbols: SymbolIndex) -> FileDiff {
+        var diff = self
         let language = Language.forFile(file.name)
-        diff.old.tokens = Highlighter.highlight(diff.old.lines, language: language, symbols: symbols)
-        diff.new.tokens = Highlighter.highlight(diff.new.lines, language: language, symbols: symbols)
+        diff.id = UUID()
+        diff.old.tokens = Highlighter.highlight(old.lines, language: language, symbols: symbols)
+        diff.new.tokens = Highlighter.highlight(new.lines, language: language, symbols: symbols)
+        diff.old.emphasis = [:]
+        diff.new.emphasis = [:]
         diff.markEmphasis()
+        diff.hasColors = true
         return diff
     }
 

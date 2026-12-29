@@ -66,7 +66,9 @@ final class KeyWindow: NSWindow {
             model.stop()
             window.close()
         }
-        await waitUntil { model.diff != nil && window.contentView.flatMap { canvas(in: $0) }?.diffLayout.new.lineCount == 80 }
+        await waitUntil { model.diff != nil }
+        model.openTab("a.swift")
+        await waitUntil { window.contentView.flatMap { canvas(in: $0) }.map { !$0.diffLayout.isAligned && $0.diffLayout.new.lineCount == 80 } ?? false }
         #expect(model.connection == .none)
 
         // Finding text shows the match, wherever it is.
@@ -213,7 +215,7 @@ final class KeyWindow: NSWindow {
         }
         model.refresh()
         await waitUntil { model.diff != nil }
-        model.selectedPath = "Use.swift"
+        model.choose("Use.swift")
         await waitUntil { model.diff?.file.path == "Use.swift" }
 
         // The old commit has the definition under the file's old name.
@@ -232,7 +234,11 @@ final class KeyWindow: NSWindow {
             #expect(model.diff?.file.path == "Outside.swift")
             model.refresh()
             try await Task.sleep(for: .milliseconds(delay))
+            // Going back leaves its tab open, and with it the file in the list.
             model.goBack()
+            #expect(model.tab == .all && model.selectedPath == "Use.swift")
+            #expect(model.fileTabs == ["Outside.swift"])
+            model.closeTab("Outside.swift")
             try await Task.sleep(for: .milliseconds(600))
             #expect(model.files.map(\.path).sorted() == ["After.swift", "Use.swift"])
         }
@@ -241,11 +247,108 @@ final class KeyWindow: NSWindow {
         await waitUntil { model.diff?.file.path == "Outside.swift" }
         model.startDraft(side: .new, lines: 1...1)
         try #require(model.drafts.first).text = "Why?"
-        model.goBack()
+        model.closeTab("Outside.swift")
         #expect(model.files.contains { $0.path == "Outside.swift" })
         model.refresh()
         try await Task.sleep(for: .milliseconds(600))
         #expect(model.files.contains { $0.path == "Outside.swift" })
+    }
+
+    @Test func showsAllFilesInOneListAndOneFileInATab() async throws {
+        let folder = URL.temporaryDirectory.appending(path: "LocalRevTabs-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let process = Process()
+        process.executableURL = URL(filePath: "/bin/sh")
+        // Three files of 200 lines, each with line 100 changed, and c.txt with a second line there.
+        process.arguments = ["-ec", """
+        cd '\(folder.path)'; git init -q -b main
+        for f in a b c; do seq 1 200 | sed "s/^/$f /" > $f.txt; done
+        git add .; git -c user.name=t -c user.email=t@example.com commit -qm one
+        for f in a b c; do sed -i '' 's/ 100$/ hundred/' $f.txt; done
+        sed -i '' 's/^c hundred$/c hundred\\
+        more/' c.txt
+        """]
+        try process.run()
+        process.waitUntilExit()
+        let root = try #require(Git.root(of: folder.path))
+        defer { try? FileManager.default.removeItem(at: ReviewStore(root: root).directory) }
+        let model = ReviewModel(root: root)
+        let window = KeyWindow(contentViewController: NSHostingController(rootView: ReviewView(model: model)))
+        window.isReleasedWhenClosed = false
+        window.setFrame(CGRect(x: 50, y: 50, width: 1200, height: 500), display: true)
+        window.orderFront(nil)
+        model.start(byClaude: false)
+        defer {
+            model.stop()
+            window.close()
+        }
+        func canvases(in view: NSView? = window.contentView) -> [DiffCanvas] {
+            guard let view, !view.isHidden else { return [] }
+            return (view as? DiffCanvas).map { [$0] } ?? view.subviews.flatMap { canvases(in: $0) }
+        }
+        func canvas(_ path: String) -> DiffCanvas? { canvases().first { $0.diff?.file.path == path } }
+        func file(_ path: String) throws -> ChangedFile { try #require(model.files.first { $0.path == path }) }
+
+        // Only the changes, with the same height on both sides.
+        await waitUntil { canvases().count >= 2 }
+        #expect(model.tab == .all)
+        let first = try #require(canvas("a.txt")), layout = first.diffLayout
+        #expect(layout.new.folds == [0..<96, 103..<200])
+        #expect(layout.new.height == layout.old.height)
+        #expect(layout.height < 12 * first.lineHeight)
+
+        // A reviewed file collapses, and so does one that the user closes.
+        model.setReviewed(true, try file("a.txt"))
+        await waitUntil { canvas("a.txt") == nil }
+        #expect(canvas("a.txt") == nil && canvas("b.txt") != nil)
+        model.setCollapsed(false, try file("a.txt"))
+        model.setCollapsed(true, try file("b.txt"))
+        await waitUntil { canvas("a.txt") != nil && canvas("b.txt") == nil }
+        #expect(canvas("a.txt") != nil && canvas("b.txt") == nil)
+
+        // A place in a collapsed file that is left out.
+        model.go(to: Definition(path: "b.txt", place: TextPlace(side: .new, line: 19, range: NSRange(location: 0, length: 1))),
+                 from: try #require(SymbolUse(in: FileText(lines: ["use"]), side: .new, line: 0, character: 1, language: .forFile("a.txt"))),
+                 in: "a.txt")
+        await waitUntil { canvas("b.txt").map { !$0.diffLayout.new.isHidden(19) } ?? false }
+        let second = try #require(canvas("b.txt"))
+        #expect(model.tab == .all && model.selectedPath == "b.txt")
+        #expect(second.diffLayout.new.folds == [103..<200])
+        #expect(second.isOnScreen(TextPlace(side: .new, line: 19, range: NSRange(location: 0, length: 1))))
+
+        // A comment is on the file that it was made in, and keeps its place in sight.
+        model.startDraft(side: .new, lines: 101...101, in: try #require(model.diffs["c.txt"]))
+        #expect(model.drafts.map(\.path) == ["c.txt"])
+        model.drafts.first.map(model.discard)
+
+        // A tab with the changes first, then the whole file, and then the list where it was.
+        let listPosition = try #require(model.listPosition)
+        model.openTab("c.txt")
+        await waitUntil { canvases().map(\.diff?.file.path) == ["c.txt"] }
+        let tab = try #require(canvas("c.txt"))
+        #expect(tab.diffLayout.new.folds == [0..<96, 104..<201])
+        model.toggleWholeFile()
+        await waitUntil { tab.diffLayout.new.folds.isEmpty }
+        #expect(tab.diffLayout.new.height == 201 * tab.lineHeight)
+        #expect(tab.isOnScreen(TextPlace(side: .new, line: 99, range: NSRange(location: 0, length: 1))))
+        model.choose("b.txt")
+        #expect(model.tab == .all)
+        model.openTab("b.txt")
+        model.choose("c.txt")
+        #expect(model.tab == .file("c.txt"))
+        model.closeTab("c.txt")
+        #expect(model.tab == .file("b.txt"))
+        model.closeTab("b.txt")
+        #expect(model.tab == .all && model.fileTabs.isEmpty)
+        #expect(listPosition.path == "b.txt")
+        await waitUntil { canvases().count >= 2 }
+        #expect(canvas("b.txt") != nil)
+
+        // New text shows without a new list.
+        try "a 1\n".write(to: folder.appending(path: "a.txt"), atomically: true, encoding: .utf8)
+        await waitUntil { model.diffs["a.txt"]?.new.lines == ["a 1"] }
+        #expect(!model.isReviewed(try file("a.txt")))
     }
 
     @Test func marksFilesAsReviewedUntilTheyChange() async throws {

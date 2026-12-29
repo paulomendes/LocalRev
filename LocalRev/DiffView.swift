@@ -1,10 +1,12 @@
 import AppKit
 import SwiftUI
 
-/// The side-by-side diff: the working copy on the left and the base on the right, like in Xcode.
+/// The side-by-side diff of one file: the working copy on the left and the base on the right, like in Xcode.
 struct DiffView: NSViewRepresentable {
     var model: ReviewModel
     var diff: FileDiff
+    var foldsUnchangedLines: Bool
+    var unfolded: Set<Int>
     var theme: Theme
     var changeColors: ChangeColors
     var searchTerm: String
@@ -14,7 +16,7 @@ struct DiffView: NSViewRepresentable {
 
     func updateNSView(_ view: DiffContainerView, context: Context) {
         view.update(
-            diff: diff, theme: theme, changeColors: changeColors,
+            diff: diff, folding: foldsUnchangedLines ? .init(unfolded: unfolded) : nil, theme: theme, changeColors: changeColors,
             comments: model.comments(in: diff.file.path), drafts: model.drafts.filter { $0.path == diff.file.path },
             searchTerm: searchTerm, currentMatch: currentMatch)
     }
@@ -43,11 +45,13 @@ final class DiffContainerView: NSView {
     private let scrollView = NSScrollView()
     private let documentView = FlippedView()
     private let canvas: DiffCanvas
+    private let model: ReviewModel
     private let marks = ChangeMarksView()
     /// Set while the view has no size yet, and so cannot tell where its first change goes.
     private var opensAtFirstChange = false
 
     init(model: ReviewModel) {
+        self.model = model
         canvas = DiffCanvas(model: model)
         super.init(frame: .zero)
         scrollView.hasVerticalScroller = true
@@ -63,9 +67,25 @@ final class DiffContainerView: NSView {
         NotificationCenter.default.addObserver(
             self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
         canvas.layoutChanged = { [weak self] in self?.resizeDocument() }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
         model.reveal = { [weak self] side, line in self?.reveal(side, line: line) }
         model.select = { [weak self] in self?.select($0) }
         model.moveToChange = { [weak self] step in self?.moveToChange(step) }
+    }
+
+    override func viewWillMove(toWindow window: NSWindow?) {
+        super.viewWillMove(toWindow: window)
+        if window == nil { savePosition() }
+    }
+
+    /// Lets the tab of this file open where the user left it.
+    private func savePosition() {
+        guard !opensAtFirstChange, let path = canvas.diff?.file.path else { return }
+        model.savePosition(scrollView.contentView.bounds.minY, of: path)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -73,17 +93,22 @@ final class DiffContainerView: NSView {
     override var isFlipped: Bool { true }
 
     func update(
-        diff: FileDiff, theme: Theme, changeColors: ChangeColors, comments: [ReviewComment], drafts: [Draft],
-        searchTerm: String, currentMatch: TextPlace?
+        diff: FileDiff, folding: DiffCanvas.Folding?, theme: Theme, changeColors: ChangeColors, comments: [ReviewComment],
+        drafts: [Draft], searchTerm: String, currentMatch: TextPlace?
     ) {
         let isNewFile = diff.file.path != canvas.diff?.file.path
+        if isNewFile { savePosition() }
+        // Showing the whole file, or only its changes again, keeps the same code on screen.
+        let shownLine = !isNewFile && (folding == nil) != (canvas.folding == nil) ? canvas.lineNearTop : nil
         layer?.backgroundColor = theme.background.cgColor
         scrollView.verticalScroller?.knobStyle = theme.isDark ? .light : .dark
         // At another font size, the same part of the file stays on screen.
         let isResized = !isNewFile && theme.lineHeight != canvas.lineHeight
         let progress = scrollLimit > 0 ? scrollView.contentView.bounds.minY / scrollLimit : 0
-        canvas.update(diff: diff, theme: theme, changeColors: changeColors, comments: comments, drafts: drafts)
+        canvas.update(diff: diff, folding: folding, theme: theme, changeColors: changeColors, comments: comments, drafts: drafts)
         if isResized { scroll(to: progress * scrollLimit) }
+        if let shownLine { scroll(to: canvas.diffLayout.scroll(
+            toShow: canvas.diffLayout.new.top(of: shownLine), on: .new, viewHeight: bounds.height)) }
         let isNewMatch = currentMatch != nil && currentMatch != canvas.currentMatch
         canvas.searchTerm = searchTerm
         canvas.currentMatch = currentMatch
@@ -94,6 +119,7 @@ final class DiffContainerView: NSView {
         } else if isNewMatch {
             showCurrentMatch()
         }
+        if bounds.height > 0 { model.didShow(diff, in: .file(diff.file.path)) }
     }
 
     override func makeBackingLayer() -> CALayer { CALayer() }
@@ -107,15 +133,19 @@ final class DiffContainerView: NSView {
         marks.frame = CGRect(x: bounds.width - scroller, y: 0, width: 3, height: bounds.height)
         resizeDocument()
         showFirstChange()
+        if bounds.height > 0, let diff = canvas.diff { model.didShow(diff, in: .file(diff.file.path)) }
     }
 
-    /// A file opens at its first change, which is what there is to review, or at the match that the user picked.
+    /// A file opens at its first change, which is what there is to review, at the match that the user picked, or where
+    /// the user left it.
     private func showFirstChange() {
         guard opensAtFirstChange, bounds.height > 0 else { return }
         opensAtFirstChange = false
         scroll(to: 0)
         if canvas.currentMatch != nil {
             showCurrentMatch()
+        } else if let position = canvas.diff.flatMap({ model.position(of: $0.file.path) }) {
+            scroll(to: position)
         } else if let first = canvas.diff?.blocks.first(where: \.isChange) { reveal(first) }
     }
 
@@ -152,6 +182,7 @@ final class DiffContainerView: NSView {
 
     private func reveal(_ side: DiffSide, line: Int) {
         opensAtFirstChange = false
+        canvas.unfold(line - 1, side)
         let layout = canvas.diffLayout
         scroll(to: layout.scroll(toShow: layout.side(side).top(of: line - 1), on: side, viewHeight: bounds.height))
     }
@@ -175,7 +206,7 @@ final class DiffContainerView: NSView {
     }
 }
 
-private final class FlippedView: NSView {
+final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
@@ -197,6 +228,12 @@ private final class ChangeMarksView: NSView {
 
 /// Draws the lines that are on screen, and hosts the comments between them.
 final class DiffCanvas: NSView, NSMenuItemValidation {
+    /// Leaves out unchanged lines, except those that the user asked for.
+    struct Folding: Equatable {
+        /// The ids of the open folds.
+        var unfolded: Set<Int> = []
+    }
+
     private struct Position: Comparable {
         var line: Int
         var character: Int
@@ -207,10 +244,14 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
     private static let buttonSize: CGFloat = 18
 
     private let model: ReviewModel
+    /// Whether equal code is always side by side, for a file that shares its scroller with others.
+    private let isAligned: Bool
     weak var scrollView: NSScrollView?
     var layoutChanged: () -> Void = {}
 
     private(set) var diff: FileDiff?
+    private(set) var folding: Folding?
+    private var folds: [DiffFold] = []
     private(set) var diffLayout = DiffLayout(
         blocks: [], new: .init(lineCount: 0, lineHeight: 1, inserts: []), old: .init(lineCount: 0, lineHeight: 1, inserts: []))
     private var theme = Theme.current(choice: Theme.matchXcode, appearance: NSApp.effectiveAppearance)
@@ -224,6 +265,7 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
     private var horizontalScroll: CGFloat = 0
     private var offsets: (new: CGFloat, old: CGFloat) = (0, 0)
     private var hovered: (side: DiffSide, line: Int)?
+    private var hoveredFold: Int? { didSet { if hoveredFold != oldValue { needsDisplay = true } } }
     private var selection: (side: DiffSide, anchor: Position, head: Position)?
     /// The lines being picked for a comment, from where the plus button was pressed to where the pointer is. 0-based.
     private var picked: (side: DiffSide, anchor: Int, head: Int)?
@@ -239,8 +281,9 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
 
     private var cards: [CardID: Card] = [:]
 
-    init(model: ReviewModel) {
+    init(model: ReviewModel, isAligned: Bool = false) {
         self.model = model
+        self.isAligned = isAligned
         super.init(frame: .zero)
         clipsToBounds = true
         setAccessibilityRole(.textArea)
@@ -257,22 +300,21 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
 
     // MARK: Content
 
-    func update(diff: FileDiff, theme: Theme, changeColors: ChangeColors, comments: [ReviewComment], drafts: [Draft]) {
+    func update(
+        diff: FileDiff, folding: Folding?, theme: Theme, changeColors: ChangeColors, comments: [ReviewComment], drafts: [Draft]
+    ) {
         if diff.file.path != self.diff?.file.path {
             selection = nil
             hovered = nil
             picked = nil
         }
+        let isSameText = diff.id == self.diff?.id && theme == self.theme
         self.diff = diff
+        self.folding = folding
         self.theme = theme
         self.changeColors = changeColors
-        cachedLines = [:]
-        cachedNumbers = [:]
-        let characterWidth = ("0" as NSString).size(withAttributes: [.font: theme.font]).width
-        let digits = CGFloat(String(max(diff.new.lines.count, diff.old.lines.count, 100)).count)
-        gutterWidth = (digits * characterWidth * 0.85 + 16 + Self.buttonSize).rounded(.up)
-        longestLine = CGFloat(max(diff.new.lines.lazy.map(\.utf16.count).max() ?? 0, diff.old.lines.lazy.map(\.utf16.count).max() ?? 0))
-            * characterWidth
+        if !isSameText { measure(diff) }
+        folds = folding.map { Self.folds(in: diff, folding: $0, comments: comments, drafts: drafts) } ?? []
         commented = comments.filter { comment in !drafts.contains { $0.number == comment.number } }
             .map { ($0.side, $0.lines.lowerBound - 1...$0.lines.upperBound - 1, false) }
             + drafts.map { ($0.side, $0.lines.lowerBound - 1...$0.lines.upperBound - 1, true) }
@@ -280,6 +322,41 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
         rebuildLayout()
         horizontalScroll = min(horizontalScroll, horizontalLimit)
     }
+
+    private func measure(_ diff: FileDiff) {
+        cachedLines = [:]
+        cachedNumbers = [:]
+        let characterWidth = ("0" as NSString).size(withAttributes: [.font: theme.font]).width
+        let digits = CGFloat(String(max(diff.new.lines.count, diff.old.lines.count, 100)).count)
+        gutterWidth = (digits * characterWidth * 0.85 + 16 + Self.buttonSize).rounded(.up)
+        longestLine = CGFloat(max(diff.new.lines.lazy.map(\.utf16.count).max() ?? 0, diff.old.lines.lazy.map(\.utf16.count).max() ?? 0))
+            * characterWidth
+    }
+
+    static func folds(in diff: FileDiff, folding: Folding, comments: [ReviewComment], drafts: [Draft]) -> [DiffFold] {
+        func lines(_ side: DiffSide) -> Set<Int> {
+            let ranges = comments.filter { $0.side == side }.map(\.lines) + drafts.filter { $0.side == side }.map(\.lines)
+            return Set(ranges.joined().map { $0 - 1 })
+        }
+        return DiffFold.folds(in: diff.blocks, keepingNew: lines(.new), old: lines(.old), unfolded: folding.unfolded)
+    }
+
+    /// Shows the unchanged lines around a line that is left out. Does nothing for a line that is not.
+    func unfold(_ line: Int, _ side: DiffSide) {
+        if let fold = folds.first(where: { $0.lines(side).contains(line) }) { unfold(fold) }
+    }
+
+    private func unfold(_ fold: DiffFold) {
+        guard let diff else { return }
+        folding?.unfolded.insert(fold.id)
+        folds.removeAll { $0.id == fold.id }
+        hoveredFold = nil
+        rebuildLayout()
+        model.unfold(fold.id, in: diff.file.path)
+    }
+
+    /// The line of the new side that is a bit below the top of the view.
+    var lineNearTop: Int { diffLayout.new.firstLine(below: offsets.new + bounds.height * 0.3) }
 
     func resetScroll() { horizontalScroll = 0 }
 
@@ -304,12 +381,26 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
         func side(_ side: DiffSide) -> DiffLayout.Side {
             var heights: [Int: CGFloat] = [:]
             for card in cards.values where card.side == side { heights[card.line, default: 0] += card.height }
-            return .init(lineCount: diff.text(side).lines.count, lineHeight: theme.lineHeight,
-                         inserts: heights.map { .init(line: $0.key, height: $0.value) }.sorted { $0.line < $1.line })
+            return Self.layoutSide(side, of: diff, folds: folds, lineHeight: theme.lineHeight,
+                                   inserts: heights.map { .init(line: $0.key, height: $0.value) }.sorted { $0.line < $1.line })
         }
-        diffLayout = DiffLayout(blocks: diff.blocks, new: side(.new), old: side(.old))
+        diffLayout = DiffLayout(blocks: diff.blocks, new: side(.new), old: side(.old), isAligned: isAligned)
         layoutChanged()
         positionChanged()
+    }
+
+    /// The layout of a file that shares its scroller with others, without its comments.
+    static func alignedLayout(of diff: FileDiff, unfolded: Set<Int>, lineHeight: CGFloat) -> DiffLayout {
+        let folds = DiffFold.folds(in: diff.blocks, unfolded: unfolded)
+        return DiffLayout(blocks: diff.blocks, new: layoutSide(.new, of: diff, folds: folds, lineHeight: lineHeight),
+                          old: layoutSide(.old, of: diff, folds: folds, lineHeight: lineHeight), isAligned: true)
+    }
+
+    private static func layoutSide(
+        _ side: DiffSide, of diff: FileDiff, folds: [DiffFold], lineHeight: CGFloat, inserts: [DiffLayout.Insert] = []
+    ) -> DiffLayout.Side {
+        .init(lineCount: diff.text(side).lines.count, lineHeight: lineHeight, inserts: inserts,
+              folds: folds.map { $0.lines(side) }, foldHeight: (lineHeight * 1.4).rounded())
     }
 
     private func positionChanged() {
@@ -360,7 +451,10 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
         theme.background.setFill()
         bounds.fill()
         guard let diff, let context = NSGraphicsContext.current?.cgContext else { return }
-        for block in diff.blocks where block.isChange { drawBand(block) }
+        for (block, frame) in zip(diff.blocks, diffLayout.frames) where block.isChange {
+            drawBand(frame, color: changeColors.color(for: block).withAlphaComponent(theme.isDark ? 0.2 : 0.14))
+        }
+        for (index, fold) in folds.enumerated() { drawFold(fold, isHovered: index == hoveredFold) }
         for item in commented { drawRange(item.side, item.lines, isActive: item.isDraft) }
         if let picked { drawRange(picked.side, min(picked.anchor, picked.head)...max(picked.anchor, picked.head), isActive: true) }
         for side in [DiffSide.new, .old] { drawText(side, diff.text(side), in: context) }
@@ -384,9 +478,10 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
         CGRect(x: frame.minX, y: frame.minY, width: 3, height: frame.height).fill(using: .sourceOver)
     }
 
-    private func drawBand(_ block: DiffBlock) {
-        let new = diffLayout.new.top(of: block.new.lowerBound) - offsets.new...diffLayout.new.top(of: block.new.upperBound) - offsets.new
-        let old = diffLayout.old.top(of: block.old.lowerBound) - offsets.old...diffLayout.old.top(of: block.old.upperBound) - offsets.old
+    /// Fills a stretch of both sides, and joins them in the middle.
+    private func drawBand(_ frame: DiffLayout.Frame, color: NSColor) {
+        let new = frame.new.lowerBound - offsets.new...frame.new.upperBound - offsets.new
+        let old = frame.old.lowerBound - offsets.old...frame.old.upperBound - offsets.old
         guard max(new.upperBound, old.upperBound) >= 0, min(new.lowerBound, old.lowerBound) <= bounds.height else { return }
 
         // A side without lines still gets a thin line, which shows where the others belong.
@@ -404,8 +499,35 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
                    controlPoint2: CGPoint(x: middle, y: max(new.upperBound, new.lowerBound + 1)))
         path.line(to: CGPoint(x: 0, y: max(new.upperBound, new.lowerBound + 1)))
         path.close()
-        changeColors.color(for: block).withAlphaComponent(theme.isDark ? 0.2 : 0.14).setFill()
+        color.setFill()
         path.fill()
+    }
+
+    private func frame(of fold: DiffFold) -> DiffLayout.Frame {
+        func range(_ side: DiffSide) -> ClosedRange<CGFloat> {
+            let layout = diffLayout.side(side), lines = fold.lines(side)
+            return layout.top(of: lines.lowerBound)...layout.top(of: lines.upperBound)
+        }
+        return .init(new: range(.new), old: range(.old))
+    }
+
+    private func drawFold(_ fold: DiffFold, isHovered: Bool) {
+        let frame = frame(of: fold)
+        guard max(frame.new.upperBound - offsets.new, frame.old.upperBound - offsets.old) >= 0,
+              min(frame.new.lowerBound - offsets.new, frame.old.lowerBound - offsets.old) <= bounds.height else { return }
+        drawBand(frame, color: theme.color(.plain).withAlphaComponent(isHovered ? 0.14 : 0.06))
+        let text = NSAttributedString(string: "↕  \(fold.new.count) unchanged lines", attributes: [
+            .font: NSFont.systemFont(ofSize: theme.font.pointSize * 0.85),
+            .foregroundColor: isHovered ? theme.color(.plain) : theme.lineNumber,
+        ])
+        for (side, range) in [(DiffSide.new, frame.new), (.old, frame.old)] {
+            let middle = (range.lowerBound + range.upperBound) / 2 - offset(side)
+            text.draw(at: CGPoint(x: paneStart(side) + gutterWidth, y: middle - text.size().height / 2))
+        }
+    }
+
+    private func foldIndex(at point: CGPoint) -> Int? {
+        side(at: point).flatMap { diffLayout.side($0).foldIndex(at: point.y + offset($0)) }
     }
 
     private func drawText(_ side: DiffSide, _ text: FileText, in context: CGContext) {
@@ -417,7 +539,7 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
         while line < layout.lineCount {
             let y = layout.top(of: line) - offset
             guard y < bounds.height else { break }
-            defer { line += 1 }
+            defer { line = layout.visibleLine(from: line + 1) }
 
             let number = cachedNumber(line + 1)
             context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
@@ -540,6 +662,7 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
 
     override func mouseExited(with event: NSEvent) {
         linkedSymbol = nil
+        hoveredFold = nil
         if hovered != nil {
             hovered = nil
             needsDisplay = true
@@ -557,10 +680,11 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
             hovered = target
             needsDisplay = true
         }
+        hoveredFold = bounds.contains(point) && !isOverCard ? foldIndex(at: point) : nil
         let isOverText = target != nil && point.x >= paneStart(target!.side) + gutterWidth
         linkedSymbol = isOverText && modifiers.contains(.command) ? symbol(at: point) : nil
         if bounds.contains(point), !isOverCard {
-            (linkedSymbol != nil ? NSCursor.pointingHand : isOverText ? .iBeam : .arrow).set()
+            (linkedSymbol != nil || hoveredFold != nil ? NSCursor.pointingHand : isOverText ? .iBeam : .arrow).set()
         }
     }
 
@@ -569,6 +693,8 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
         selection = nil
         needsDisplay = true
         let point = convert(event.locationInWindow, from: nil)
+        if let path = diff?.file.path { model.focus(path) }
+        if let index = foldIndex(at: point) { return unfold(folds[index]) }
         guard let side = side(at: point) else { return }
         if point.x < paneStart(side) + gutterWidth {
             guard let line = diffLayout.side(side).line(at: point.y + offset(side)),
@@ -606,7 +732,7 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
         guard let picked else { return }
         self.picked = nil
         needsDisplay = true
-        model.startDraft(side: picked.side, lines: min(picked.anchor, picked.head) + 1...max(picked.anchor, picked.head) + 1)
+        model.startDraft(side: picked.side, lines: min(picked.anchor, picked.head) + 1...max(picked.anchor, picked.head) + 1, in: diff)
         updateHover()
     }
 
@@ -649,9 +775,10 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
     }
 
     private func showDefinition(of symbol: SymbolUse) {
-        let path = diff?.file.path
+        guard let shown = diff else { return }
+        let path = shown.file.path
         Task {
-            let definitions = await model.definitions(of: symbol)
+            let definitions = await model.definitions(of: symbol, in: shown)
             // The user may have moved on meanwhile.
             guard diff?.file.path == path, diff?.text(symbol.place.side).lines.indices.contains(symbol.place.line) == true
             else { return }
@@ -660,9 +787,9 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
                 showNote(definitions.isEmpty ? "No definition of “\(symbol.name)” in this repository" : "This is the definition",
                          at: symbol.place)
             } else if others.count == 1 {
-                model.go(to: others[0], from: symbol)
+                model.go(to: others[0], from: symbol, in: path)
             } else {
-                showMenu(of: others, for: symbol)
+                showMenu(of: others, for: symbol, in: path)
             }
         }
     }
@@ -674,7 +801,7 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
         popover.show(relativeTo: frame(of: place), of: self, preferredEdge: .minY)
     }
 
-    private func showMenu(of definitions: [Definition], for symbol: SymbolUse) {
+    private func showMenu(of definitions: [Definition], for symbol: SymbolUse, in path: String) {
         let menu = NSMenu()
         for definition in definitions.prefix(30) {
             let name = definition.typeName.map { "\($0).\(symbol.name)" } ?? symbol.name
@@ -683,7 +810,7 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
                 action: #selector(chooseDefinition), keyEquivalent: "")
             item.target = self
             item.toolTip = definition.path
-            item.representedObject = { [model] in model.go(to: definition, from: symbol) }
+            item.representedObject = { [model] in model.go(to: definition, from: symbol, in: path) }
             menu.addItem(item)
         }
         if definitions.count > 30 { menu.addItem(withTitle: "and \(definitions.count - 30) more", action: nil, keyEquivalent: "") }
@@ -730,7 +857,8 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
     @objc func copy(_ sender: Any?) {
         guard let selection, let diff else { return }
         let from = min(selection.anchor.line, selection.head.line), to = max(selection.anchor.line, selection.head.line)
-        let text = (from...to).compactMap { line -> String? in
+        let layout = diffLayout.side(selection.side)
+        let text = (from...to).filter { !layout.isHidden($0) }.compactMap { line -> String? in
             selectedCharacters(in: line, selection.side).map {
                 (diff.text(selection.side).lines[line] as NSString).substring(with: NSRange($0))
             }
@@ -759,6 +887,9 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
         var order: Int
         var height: CGFloat
     }
+
+    /// Whether it holds what the user is writing, or measured heights, which would be lost with it.
+    var hasCards: Bool { !cards.isEmpty }
 
     private func updateCards(comments: [ReviewComment], drafts: [Draft]) {
         var wanted: [CardID: (side: DiffSide, line: Int, order: Int, view: AnyView)] = [:]

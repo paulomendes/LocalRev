@@ -25,6 +25,14 @@ final class Draft: CodeReference, Identifiable {
     var isEmpty: Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 }
 
+/// What the window shows next to the file list.
+enum ReviewTab: Hashable {
+    /// Every changed file in one list.
+    case all
+    /// One file, by its path.
+    case file(String)
+}
+
 /// Everything one review window shows, for one repository.
 @Observable
 final class ReviewModel {
@@ -45,7 +53,13 @@ final class ReviewModel {
     private(set) var scope = ReviewScope.uncommitted
     private(set) var files: [ChangedFile] = []
     private(set) var isLoading = true
-    private(set) var diff: FileDiff?
+    private(set) var tab = ReviewTab.all
+    /// Paths of the files with a tab of their own, in the order of the tabs.
+    private(set) var fileTabs: [String] = []
+    /// The text of the listed files by path, as far as it is loaded.
+    private(set) var diffs: [String: FileDiff] = [:]
+    /// The current file: the one of the tab, or in the list of all files the one that the user is at.
+    var diff: FileDiff? { selectedPath.flatMap { diffs[$0] } }
     private(set) var review: Review
     private(set) var drafts: [Draft] = []
     private(set) var connection = Connection.none
@@ -54,12 +68,9 @@ final class ReviewModel {
     /// Fingerprints of the reviewed changes. A file that changes gets another one, and so loses its mark by itself.
     private var reviewed: Set<String>
 
-    var selectedPath: String? {
-        didSet {
-            guard selectedPath != oldValue else { return }
-            if visitedPath != selectedPath { leaveVisitedFile() }
-            loadDiff()
-        }
+    /// The path of the current file.
+    private(set) var selectedPath: String? {
+        didSet { if selectedPath != oldValue { search.openFileChanged() } }
     }
 
     /// Moves the diff to a line or a change. Set by the diff view while it is on screen.
@@ -79,11 +90,36 @@ final class ReviewModel {
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var needsRefresh = false
-    @ObservationIgnored private var diffTask: Task<Void, Never>?
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    /// Grows when names in the code may need other colors.
+    private(set) var symbolsVersion = 0
+    /// Which text has its colors, and from which symbols.
+    @ObservationIgnored private var colorings: [String: (id: UUID, version: Int)] = [:]
+    @ObservationIgnored private var pathsBeingColored: Set<String> = []
+
+    /// Tabs that show the whole file, and not only the changes.
+    private var wholeFiles: Set<String> = []
+    /// The ids of the folds that the user opened, by path.
+    private(set) var unfolded: [String: Set<Int>] = [:]
+    /// What the user chose for a file in the list. The others are collapsed once they are reviewed.
+    private var collapseChoices: [String: Bool] = [:]
+    @ObservationIgnored private var positions: [String: CGFloat] = [:]
+
+    struct ListPosition {
+        var path: String
+        /// From the top of that file.
+        var offset: CGFloat = 0
+    }
+    /// Where the list of all files is scrolled to.
+    @ObservationIgnored var listPosition: ListPosition?
+    /// Grows when the list must scroll to `listPosition`.
+    private(set) var listJumps = 0
+
     /// What to do once a file is on screen.
     @ObservationIgnored private var pendingReveal: (path: String, reveal: () -> Void)?
 
     private struct Location {
+        var tab: ReviewTab
         var path: String
         var place: TextPlace
     }
@@ -91,8 +127,6 @@ final class ReviewModel {
     private var backLocations: [Location] = []
     private var forwardLocations: [Location] = []
     @ObservationIgnored private var location: Location?
-    /// A file outside the change that is listed only while it is open.
-    @ObservationIgnored private var visitedPath: String?
 
     init(root: String) {
         self.root = root
@@ -162,25 +196,23 @@ final class ReviewModel {
         (branch, scopes, scope) = (result.0, result.1, result.2)
         base = result.3
         // Only now, because the user may have opened or left a file outside the change meanwhile.
-        let others = Set(review.comments.map(\.path) + drafts.filter { !$0.isEmpty }.map(\.path) + [visitedPath].compactMap(\.self))
+        let others = Set(review.comments.map(\.path) + drafts.filter { !$0.isEmpty }.map(\.path) + fileTabs)
             .subtracting(result.4.map(\.path)).filter(isOnDisk)
         let listed = result.4 + others.sorted().map { ChangedFile(path: $0, oldPath: $0, status: .unchanged) }
         if files != listed { files = listed }
         isLoading = false
         search.changedFilesChanged()
 
-        if let selectedPath, files.contains(where: { $0.path == selectedPath }) {
-            loadDiff()
-        } else {
-            selectedPath = files.first?.path
-        }
+        for path in fileTabs where !files.contains(where: { $0.path == path }) { closeTab(path) }
+        if !files.contains(where: { $0.path == selectedPath }) { selectedPath = files.first?.path }
+        loadDiffs()
 
         let paths = files.map(\.path)
         let symbols = await Task.detached(priority: .utility) { git.declaredSymbols(inFilesLike: paths) }.value
         if symbols.types != self.symbols.types || symbols.functions != self.symbols.functions
             || symbols.variables != self.symbols.variables {
             self.symbols = symbols
-            loadDiff()
+            symbolsVersion += 1
         }
     }
 
@@ -194,29 +226,199 @@ final class ReviewModel {
         if isRelevant { refresh() }
     }
 
-    private func loadDiff() {
-        diffTask?.cancel()
-        guard let file = files.first(where: { $0.path == selectedPath }) else {
-            diff = nil
-            search.openFileChanged()
-            return
+    /// Reads the files that are not loaded yet or have changed, a few at a time, the current one first.
+    private func loadDiffs() {
+        let listed = Set(files.map(\.path))
+        if diffs.keys.contains(where: { !listed.contains($0) }) { diffs = diffs.filter { listed.contains($0.key) } }
+        search.openFileChanged()
+        let stale = files.filter { file in
+            guard let diff = diffs[file.path] else { return true }
+            return file.fingerprint == nil || diff.file != file || diff.notice != nil
         }
-        let base = base, git = git, symbols = symbols
-        diffTask = Task {
-            let loaded = await Task.detached(priority: .userInitiated) {
-                FileDiff.load(file, base: base, git: git, symbols: symbols)
-            }.value
-            guard !Task.isCancelled else { return }
-            moveComments(in: loaded)
-            diff = loaded
-            search.openFileChanged()
-            if let target = pendingReveal, target.path == file.path {
-                pendingReveal = nil
-                // After the diff view has laid out the new file.
-                DispatchQueue.main.async(execute: target.reveal)
+        loadTask?.cancel()
+        var waiting = stale.filter { $0.path == selectedPath } + stale.filter { $0.path != selectedPath }
+        let base = base, git = git
+        loadTask = Task {
+            var count = 8
+            while !waiting.isEmpty {
+                let batch = Array(waiting.prefix(count)), symbols = symbols, version = symbolsVersion
+                waiting.removeFirst(batch.count)
+                count = 32
+                // Text that had colors must not lose them for a moment.
+                let colored = Set(batch.map(\.path).filter { $0 == selectedPath || diffs[$0]?.hasColors == true })
+                let loaded = await Task.detached(priority: .userInitiated) {
+                    await withTaskGroup(of: FileDiff.self) { group in
+                        for file in batch {
+                            group.addTask {
+                                let diff = FileDiff.loadText(file, base: base, git: git)
+                                return colored.contains(file.path) ? diff.colored(symbols: symbols) : diff
+                            }
+                        }
+                        return await group.reduce(into: []) { $0.append($1) }
+                    }
+                }.value
+                guard !Task.isCancelled else { return }
+                show(loaded, version: version)
             }
         }
     }
+
+    private func show(_ loaded: [FileDiff], version: Int) {
+        var diffs = diffs
+        for diff in loaded {
+            let path = diff.file.path
+            if var old = diffs[path], old.notice == diff.notice, old.blocks == diff.blocks, old.new.lines == diff.new.lines,
+               old.old.lines == diff.old.lines {
+                old.file = diff.file
+                diffs[path] = old
+                continue
+            }
+            moveComments(in: diff)
+            diffs[path] = diff
+            if diff.hasColors { colorings[path] = (diff.id, version) }
+        }
+        self.diffs = diffs
+        if loaded.contains(where: { $0.file.path == selectedPath }) { search.openFileChanged() }
+    }
+
+    /// Colors the text of files that are on screen, unless it has its colors already.
+    func color(_ paths: [String]) {
+        for path in paths where !pathsBeingColored.contains(path) {
+            guard let diff = diffs[path], diff.notice == nil else { continue }
+            let version = symbolsVersion, symbols = symbols
+            if let coloring = colorings[path], coloring == (diff.id, version) { continue }
+            pathsBeingColored.insert(path)
+            Task {
+                let colored = await Task.detached(priority: .userInitiated) { diff.colored(symbols: symbols) }.value
+                pathsBeingColored.remove(path)
+                guard let current = diffs[path] else { return }
+                // Newer text gets its colors now, because nothing else may ask for them again.
+                guard current.id == diff.id else { return color([path]) }
+                colorings[path] = (colored.id, version)
+                var result = colored
+                result.file = current.file
+                diffs[path] = result
+            }
+        }
+    }
+
+    // MARK: Tabs
+
+    func isInChange(_ path: String) -> Bool { files.contains { $0.path == path && $0.status != .unchanged } }
+
+    /// Opens a file in a tab of its own, or goes to that tab.
+    func openTab(_ path: String) { show(path, in: .file(path)) }
+
+    func activate(_ tab: ReviewTab) {
+        switch tab {
+        case .file(let path): openTab(path)
+        case .all:
+            self.tab = .all
+            // Back to where the list was.
+            if let path = listPosition?.path, isInChange(path) {
+                selectedPath = path
+            } else if let first = files.first {
+                selectedPath = first.path
+            }
+        }
+    }
+
+    func closeTab(_ path: String) {
+        guard let index = fileTabs.firstIndex(of: path) else { return }
+        fileTabs.remove(at: index)
+        forget(path)
+        guard tab == .file(path) else { return }
+        activate(fileTabs.isEmpty ? .all : .file(fileTabs[min(index, fileTabs.count - 1)]))
+    }
+
+    /// Forgets how the tab of a file looked, and the file too if only the tab kept it in the list.
+    private func forget(_ path: String) {
+        wholeFiles.remove(path)
+        positions[path] = nil
+        let hasDraft = drafts.contains { $0.path == path && !$0.isEmpty }
+        if comments(in: path).isEmpty, !hasDraft { files.removeAll { $0.path == path && $0.status == .unchanged } }
+    }
+
+    func moveToTab(_ step: Int) {
+        let tabs = [ReviewTab.all] + fileTabs.map(ReviewTab.file)
+        guard let index = tabs.firstIndex(of: tab) else { return }
+        activate(tabs[(index + step + tabs.count) % tabs.count])
+    }
+
+    /// Goes to a file that the user picked by its name: in its tab if it has one and the user is not in the list of all
+    /// files, and in that list otherwise. Files outside the change are not in that list, and so always get a tab.
+    /// - Parameter expands: whether to show its code, although the file is collapsed.
+    func choose(_ path: String, expands: Bool = false) {
+        let tab = tabForBrowsing(to: path)
+        if tab == .all {
+            if expands { expand(path) }
+            listPosition = ListPosition(path: path)
+            listJumps += 1
+        }
+        show(path, in: tab)
+    }
+
+    private func tabForBrowsing(to path: String) -> ReviewTab {
+        isInChange(path) && (tab == .all || !fileTabs.contains(path)) ? .all : .file(path)
+    }
+
+    private func show(_ path: String, in tab: ReviewTab) {
+        if tab != .all, !fileTabs.contains(path) { fileTabs.append(path) }
+        self.tab = tab
+        selectedPath = path
+    }
+
+    /// Goes to the next or the previous file. A file tab shows that file from then on, unless it has a tab already.
+    func moveToFile(_ step: Int) {
+        let files = tab == .all ? files.filter { $0.status != .unchanged } : files
+        guard let index = files.firstIndex(where: { $0.path == selectedPath }), files.indices.contains(index + step) else { return }
+        let path = files[index + step].path
+        if case .file(let old) = tab, !fileTabs.contains(path), let position = fileTabs.firstIndex(of: old) {
+            fileTabs[position] = path
+            forget(old)
+        }
+        if tab == .all { choose(path) } else { openTab(path) }
+    }
+
+    /// Called when the user scrolls or clicks in the list of all files.
+    func focus(_ path: String) {
+        if tab == .all, selectedPath != path { selectedPath = path }
+    }
+
+    // MARK: What is left out
+
+    /// Whether the tab of a file shows all of it. A file outside the change has nothing else to show.
+    func showsWholeFile(_ path: String) -> Bool { wholeFiles.contains(path) || !isInChange(path) }
+
+    func setShowsWholeFile(_ showsWholeFile: Bool, _ path: String) {
+        if showsWholeFile { wholeFiles.insert(path) } else { wholeFiles.remove(path) }
+    }
+
+    func toggleWholeFile() {
+        guard case .file(let path) = tab, isInChange(path) else { return NSSound.beep() }
+        setShowsWholeFile(!showsWholeFile(path), path)
+    }
+
+    func unfold(_ fold: Int, in path: String) { unfolded[path, default: []].insert(fold) }
+
+    /// Whether only the name of a file shows in the list of all files.
+    func isCollapsed(_ file: ChangedFile) -> Bool { collapseChoices[file.path] ?? isReviewed(file) }
+
+    func setCollapsed(_ isCollapsed: Bool, _ file: ChangedFile) { collapseChoices[file.path] = isCollapsed }
+
+    func setAllCollapsed(_ isCollapsed: Bool) {
+        for file in files { collapseChoices[file.path] = isCollapsed }
+    }
+
+    private func expand(_ path: String) {
+        if let file = files.first(where: { $0.path == path }), isCollapsed(file) { setCollapsed(false, file) }
+    }
+
+    func savePosition(_ position: CGFloat, of path: String) {
+        if fileTabs.contains(path) { positions[path] = position }
+    }
+
+    func position(of path: String) -> CGFloat? { positions[path] }
 
     // MARK: Reviewed files
 
@@ -229,15 +431,16 @@ final class ReviewModel {
     private func marks(of file: ChangedFile) -> [String] { [file.fingerprint, file.fingerprintAsAdded].compactMap(\.self) }
 
     func setReviewed(_ isReviewed: Bool, _ file: ChangedFile) {
-        // Of the open file, the user has reviewed what is on screen, which can be older than what is on disk.
-        let file = diff.flatMap { $0.file.path == file.path ? $0.file : nil } ?? file
+        // Of a file on screen, the user has reviewed that text, which can be older than what is on disk.
+        let file = tab == .all || file.path == selectedPath ? diffs[file.path]?.file ?? file : file
+        collapseChoices[file.path] = nil
         guard let fingerprint = file.fingerprint else { return }
         if isReviewed { reviewed.insert(fingerprint) } else { reviewed.subtract(marks(of: file)) }
         store.save(reviewed: reviewed)
     }
 
     func toggleOpenFileReviewed() {
-        guard let file = diff?.file, file.path == selectedPath, file.fingerprint != nil else { return NSSound.beep() }
+        guard let file = diff?.file, file.fingerprint != nil else { return NSSound.beep() }
         setReviewed(!isReviewed(file), file)
     }
 
@@ -263,22 +466,31 @@ final class ReviewModel {
 
     func show(_ comment: ReviewComment) {
         collapsedComments.remove(comment.number)
-        open(comment.path) { [weak self] in self?.reveal?(comment.side, comment.lines.upperBound) }
+        open(comment.path, in: tabForBrowsing(to: comment.path)) { [weak self] in self?.reveal?(comment.side, comment.lines.upperBound) }
     }
 
-    /// Opens a file, and then moves to a place in it.
-    private func open(_ path: String, then reveal: @escaping () -> Void) {
-        if selectedPath == path, diff?.file.path == path {
-            reveal()
-        } else {
-            pendingReveal = (path, reveal)
-            selectedPath = path
-        }
+    /// Goes to a file, and then to a place in it.
+    private func open(_ path: String, in tab: ReviewTab, then reveal: @escaping () -> Void) {
+        let isCollapsed = tab == .all && files.contains { $0.path == path && self.isCollapsed($0) }
+        if self.tab == tab, selectedPath == path, diffs[path] != nil, !isCollapsed { return reveal() }
+        pendingReveal = (path, reveal)
+        if tab == .all { expand(path) }
+        show(path, in: tab)
     }
 
-    /// - Parameter lines: 1-based. The part outside the text is left out.
-    func startDraft(side: DiffSide, lines: ClosedRange<Int>) {
-        guard let diff else { return }
+    /// Called by the views once a file is laid out.
+    func didShow(_ diff: FileDiff, in tab: ReviewTab) {
+        guard let target = pendingReveal, target.path == diff.file.path, tab == self.tab else { return }
+        pendingReveal = nil
+        // Not in the middle of an update of the views.
+        DispatchQueue.main.async(execute: target.reveal)
+    }
+
+    /// - Parameters:
+    ///   - lines: 1-based. The part outside the text is left out.
+    ///   - diff: the text that the lines are in, or nil for the current file.
+    func startDraft(side: DiffSide, lines: ClosedRange<Int>, in diff: FileDiff? = nil) {
+        guard let diff = diff ?? self.diff else { return }
         let path = diff.file.path, text = diff.text(side).lines
         let first = max(lines.lowerBound, 1), last = min(lines.upperBound, text.count)
         guard first <= last,
@@ -423,8 +635,9 @@ final class ReviewModel {
     var canGoBack: Bool { !backLocations.isEmpty }
     var canGoForward: Bool { !forwardLocations.isEmpty }
 
-    func definitions(of symbol: SymbolUse) async -> [Definition] {
-        guard let diff else { return [] }
+    /// - Parameter diff: the text that the symbol is in, or nil for the current file.
+    func definitions(of symbol: SymbolUse, in diff: FileDiff? = nil) async -> [Definition] {
+        guard let diff = diff ?? self.diff else { return [] }
         let lines = diff.text(symbol.place.side).lines, git = git, base = base
         // The old text of a renamed file is still the same file here.
         let path = diff.file.path
@@ -441,11 +654,13 @@ final class ReviewModel {
         }
     }
 
-    func go(to definition: Definition, from symbol: SymbolUse) {
-        guard let path = diff?.file.path else { return }
-        backLocations.append(Location(path: path, place: symbol.place))
+    /// - Parameter path: the file that the symbol is in, or nil for the current file.
+    func go(to definition: Definition, from symbol: SymbolUse, in path: String? = nil) {
+        guard let path = path ?? selectedPath else { return }
+        backLocations.append(Location(tab: tab, path: path, place: symbol.place))
         forwardLocations = []
-        go(to: Location(path: definition.path, place: definition.place))
+        let isInList = tab == .all && isInChange(definition.path)
+        go(to: Location(tab: isInList ? .all : .file(definition.path), path: definition.path, place: definition.place))
     }
 
     func goBack() {
@@ -463,18 +678,13 @@ final class ReviewModel {
     private func go(to target: Location) {
         location = target
         if !files.contains(where: { $0.path == target.path }) {
-            leaveVisitedFile()
-            visitedPath = target.path
             files.append(ChangedFile(path: target.path, oldPath: target.path, status: .unchanged))
+            // Before anything reloads, so that the tab keeps the file in the list.
+            openTab(target.path)
+            loadDiffs()
         }
-        open(target.path) { [weak self] in self?.select?(target.place) }
-    }
-
-    private func leaveVisitedFile() {
-        guard let path = visitedPath else { return }
-        visitedPath = nil
-        let hasDraft = drafts.contains { $0.path == path && !$0.isEmpty }
-        if comments(in: path).isEmpty, !hasDraft { files.removeAll { $0.path == path && $0.status == .unchanged } }
+        let tab = isInChange(target.path) ? target.tab : .file(target.path)
+        open(target.path, in: tab) { [weak self] in self?.select?(target.place) }
     }
 
     // MARK: Editing

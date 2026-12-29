@@ -154,6 +154,65 @@ struct DiffLayoutTests {
         #expect(layout.new.line(at: 191) == 11)
         #expect(layout.new.firstLine(below: 195) == 11)
     }
+
+    @Test func leavesOutLinesAwayFromChangesAndComments() {
+        let blocks = [
+            DiffBlock(old: 0..<100, new: 0..<100, isChange: false),
+            DiffBlock(old: 100..<100, new: 100..<150, isChange: true),
+            DiffBlock(old: 100..<200, new: 150..<250, isChange: false),
+        ]
+        #expect(DiffFold.folds(in: blocks) == [
+            DiffFold(id: 0, old: 0..<97, new: 0..<97), DiffFold(id: 100, old: 103..<200, new: 153..<250),
+        ])
+        // The second comment is too close to the end of the block to leave anything out there.
+        #expect(DiffFold.folds(in: blocks, keepingNew: [10], old: [90], unfolded: [100]) == [
+            DiffFold(id: 0, old: 0..<7, new: 0..<7), DiffFold(id: 0, old: 14..<87, new: 14..<87),
+        ])
+        #expect(DiffFold.folds(in: [DiffBlock(old: 0..<9, new: 0..<9, isChange: false)]).map(\.new) == [0..<9])
+        #expect(DiffFold.folds(in: [DiffBlock(old: 0..<3, new: 0..<3, isChange: false)]).isEmpty)
+    }
+
+    @Test func putsOneRowInPlaceOfAFold() {
+        let side = DiffLayout.Side(lineCount: 50, lineHeight: 10, inserts: [.init(line: 5, height: 80)],
+                                   folds: [10..<30, 40..<50], foldHeight: 14)
+        #expect(side.height == 308)
+        #expect(side.top(of: 10) == 180 && side.top(of: 20) == 180 && side.top(of: 30) == 194)
+        #expect(side.line(at: 175) == 9 && side.line(at: 185) == nil && side.line(at: 195) == 30)
+        #expect(side.foldIndex(at: 185) == 0 && side.foldIndex(at: 195) == nil && side.foldIndex(at: 300) == 1)
+        #expect(side.firstLine(below: 185) == 30 && side.firstLine(below: 300) == 50 && side.firstLine(below: -5) == 0)
+        #expect(side.visibleLine(from: 10) == 30 && side.visibleLine(from: 9) == 9)
+        #expect(side.isHidden(29) && !side.isHidden(30))
+    }
+
+    @Test func keepsEqualCodeSideBySide() {
+        let layout = DiffLayout(
+            blocks: [
+                DiffBlock(old: 0..<0, new: 0..<5, isChange: true),
+                DiffBlock(old: 0..<20, new: 5..<25, isChange: false),
+                DiffBlock(old: 20..<24, new: 25..<26, isChange: true),
+                DiffBlock(old: 24..<30, new: 26..<32, isChange: false),
+            ],
+            new: .init(lineCount: 32, lineHeight: 10, inserts: [.init(line: 9, height: 80)]),
+            old: .init(lineCount: 30, lineHeight: 10, inserts: [.init(line: 21, height: 50)]),
+            isAligned: true)
+        #expect(layout.height == 480)
+        #expect(layout.new.height == layout.height && layout.old.height == layout.height)
+        for line in [0, 4, 5, 19, 24, 29] {
+            #expect(layout.old.top(of: line) == layout.new.top(of: line + (line < 20 ? 5 : 2)))
+        }
+        #expect(layout.frames[0].new == 0...50 && layout.frames[0].old == 0...0)
+        #expect(layout.frames[2].new == 330...340 && layout.frames[2].old == 330...420)
+        #expect(layout.offsets(scroll: 70, viewHeight: 100) == (70, 70))
+    }
+
+    @Test func fillsTheSideOfAFileThatIsNotThere() {
+        let layout = DiffLayout(
+            blocks: [DiffBlock(old: 0..<0, new: 0..<8, isChange: true)],
+            new: .init(lineCount: 8, lineHeight: 10, inserts: []), old: .init(lineCount: 0, lineHeight: 10, inserts: []),
+            isAligned: true)
+        #expect(layout.height == 80 && layout.old.height == 80)
+        #expect(layout.old.line(at: 20) == nil)
+    }
 }
 
 struct HighlighterTests {
@@ -230,7 +289,7 @@ struct HighlighterTests {
         #expect(files.map(\.additions) == [0, 2, 0, 2])
 
         for file in files {
-            let diff = FileDiff.load(file, base: base, git: git, symbols: SymbolIndex())
+            let diff = FileDiff.loadText(file, base: base, git: git).colored(symbols: SymbolIndex())
             #expect(diff.notice == nil)
             #expect(diff.blocks.last?.new.upperBound == diff.new.lines.count)
             #expect(diff.blocks.last?.old.upperBound == diff.old.lines.count)
