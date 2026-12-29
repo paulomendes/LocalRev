@@ -36,6 +36,19 @@ struct DiffTests {
         #expect(ReviewModel.line(of: "gone", near: 9, in: ["a", "b"]) == 2)
         #expect(ReviewModel.line(of: "b", near: 1, in: []) == 1)
     }
+
+    @Test func findsACommentedRangeAgain() {
+        let code = "a\n\nb\nc"
+        #expect(ReviewModel.line(of: code, near: 1, in: ["a", "", "b", "c"]) == 1)
+        // Moved down, and not taken for the lone lines that look like a part of it.
+        #expect(ReviewModel.line(of: code, near: 1, in: ["a", "x", "", "a", "", "b", "c"]) == 4)
+        // Moved down and edited inside.
+        #expect(ReviewModel.line(of: code, near: 1, in: ["x", "y", "a", "", "B", "c"]) == 3)
+        // Gone. The range stays inside the text while it fits.
+        #expect(ReviewModel.line(of: code, near: 4, in: ["1", "2", "3", "4", "5"]) == 2)
+        #expect(ReviewModel.line(of: code, near: 4, in: ["1"]) == 1)
+        #expect(ReviewModel.line(of: code, near: 4, in: []) == 1)
+    }
 }
 
 struct SearchTests {
@@ -330,7 +343,21 @@ struct HighlighterTests {
         #expect(store.takeDeliveredNumbers().isEmpty)
 
         let prompt = CommandLineTool.prompt(for: [item], store: store)
-        #expect(prompt.contains("## Comment #3\na.swift:7"))
+        #expect(prompt.contains("## Comment #3\na.swift:7\n> x\n\nWhy?"))
+
+        let range = Batch.Item(number: 4, path: "b/a.swift", side: .old, line: 12, code: "x\n\n  y", text: "Why?", isFollowUp: false)
+        let rangePrompt = CommandLineTool.prompt(for: [range], store: store)
+        #expect(rangePrompt.contains(
+            "## Comment #4\nb/a.swift:12-14 (lines of the old version, before the change)\n> x\n> \n>   y\n\nWhy?"))
+        #expect(rangePrompt.contains("\"#4 b/a.swift:12-14\""))
+    }
+
+    /// Comments saved before there were ranges are on one line.
+    @Test func readsCommentsOfOneLine() throws {
+        let json = #"{"number":1,"path":"a","side":"new","line":7,"code":"","status":"banked","thread":[]}"#
+        let comment = try JSONDecoder().decode(ReviewComment.self, from: Data(json.utf8))
+        #expect(comment.lines == 7...7)
+        #expect(comment.fileLabel == "a:7")
     }
 }
 

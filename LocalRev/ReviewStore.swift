@@ -6,7 +6,26 @@ nonisolated enum DiffSide: String, Codable, Sendable {
     case new, old
 }
 
-nonisolated struct ReviewComment: Codable, Identifiable, Equatable, Sendable {
+/// One or more whole lines of a file, as a comment points at them.
+nonisolated protocol CodeReference {
+    var path: String { get }
+    var side: DiffSide { get }
+    /// The first line, 1-based.
+    var line: Int { get }
+    /// The text of all the lines, used to find them again after edits. It also says how many lines there are.
+    var code: String { get }
+}
+
+extension CodeReference {
+    nonisolated var codeLines: [Substring] { code.split(separator: "\n", omittingEmptySubsequences: false) }
+    /// 1-based.
+    nonisolated var lines: ClosedRange<Int> { line...(line + codeLines.count - 1) }
+    /// The lines as written after a file name: "12", or "12-19".
+    nonisolated var lineLabel: String { lines.count == 1 ? "\(line)" : "\(lines.lowerBound)-\(lines.upperBound)" }
+    nonisolated var fileLabel: String { "\((path as NSString).lastPathComponent):\(lineLabel)" }
+}
+
+nonisolated struct ReviewComment: CodeReference, Codable, Identifiable, Equatable, Sendable {
     enum Status: String, Codable, Sendable {
         /// Kept in the app until the user presses Send to Claude Code.
         case banked
@@ -27,9 +46,7 @@ nonisolated struct ReviewComment: Codable, Identifiable, Equatable, Sendable {
     var number: Int
     var path: String
     var side: DiffSide
-    /// 1-based.
     var line: Int
-    /// The commented line's text, used to find the line again after edits.
     var code: String
     var status: Status
     var thread: [Message]
@@ -45,7 +62,7 @@ nonisolated struct Review: Codable, Equatable, Sendable {
 
 /// Comments sent together, as handed to Claude Code.
 nonisolated struct Batch: Codable, Sendable {
-    struct Item: Codable, Sendable {
+    struct Item: CodeReference, Codable, Sendable {
         var number: Int
         var path: String
         var side: DiffSide

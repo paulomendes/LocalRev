@@ -225,6 +225,10 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
     private var offsets: (new: CGFloat, old: CGFloat) = (0, 0)
     private var hovered: (side: DiffSide, line: Int)?
     private var selection: (side: DiffSide, anchor: Position, head: Position)?
+    /// The lines being picked for a comment, from where the plus button was pressed to where the pointer is. 0-based.
+    private var picked: (side: DiffSide, anchor: Int, head: Int)?
+    /// The 0-based lines of the comments and drafts of this file.
+    private var commented: [(side: DiffSide, lines: ClosedRange<Int>, isDraft: Bool)] = []
     /// The name under the pointer while ⌘ is down.
     private var linkedSymbol: SymbolUse? { didSet { if linkedSymbol?.place != oldValue?.place { needsDisplay = true } } }
     private var modifierMonitor: Any?
@@ -257,6 +261,7 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
         if diff.file.path != self.diff?.file.path {
             selection = nil
             hovered = nil
+            picked = nil
         }
         self.diff = diff
         self.theme = theme
@@ -268,6 +273,9 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
         gutterWidth = (digits * characterWidth * 0.85 + 16 + Self.buttonSize).rounded(.up)
         longestLine = CGFloat(max(diff.new.lines.lazy.map(\.utf16.count).max() ?? 0, diff.old.lines.lazy.map(\.utf16.count).max() ?? 0))
             * characterWidth
+        commented = comments.filter { comment in !drafts.contains { $0.number == comment.number } }
+            .map { ($0.side, $0.lines.lowerBound - 1...$0.lines.upperBound - 1, false) }
+            + drafts.map { ($0.side, $0.lines.lowerBound - 1...$0.lines.upperBound - 1, true) }
         updateCards(comments: comments, drafts: drafts)
         rebuildLayout()
         horizontalScroll = min(horizontalScroll, horizontalLimit)
@@ -353,8 +361,27 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
         bounds.fill()
         guard let diff, let context = NSGraphicsContext.current?.cgContext else { return }
         for block in diff.blocks where block.isChange { drawBand(block) }
+        for item in commented { drawRange(item.side, item.lines, isActive: item.isDraft) }
+        if let picked { drawRange(picked.side, min(picked.anchor, picked.head)...max(picked.anchor, picked.head), isActive: true) }
         for side in [DiffSide.new, .old] { drawText(side, diff.text(side), in: context) }
-        if let hovered { drawButton(hovered.side, line: hovered.line) }
+        if let button = picked.map({ ($0.side, $0.head) }) ?? hovered { drawButton(button.0, line: button.1) }
+    }
+
+    /// Marks the lines of a comment with a bar, and with a color behind them while the comment is being made.
+    private func drawRange(_ side: DiffSide, _ lines: ClosedRange<Int>, isActive: Bool) {
+        // The comment right below a single line already shows which one it is about.
+        guard isActive || lines.count > 1 else { return }
+        let layout = diffLayout.side(side), last = min(lines.upperBound, layout.lineCount - 1)
+        guard lines.lowerBound <= last else { return }
+        let top = layout.top(of: lines.lowerBound) - offset(side)
+        let frame = CGRect(x: paneStart(side), y: top, width: paneWidth, height: layout.top(of: last) - offset(side) + theme.lineHeight - top)
+        guard frame.intersects(bounds) else { return }
+        if isActive {
+            NSColor.systemYellow.withAlphaComponent(theme.isDark ? 0.16 : 0.22).setFill()
+            frame.fill(using: .sourceOver)
+        }
+        NSColor.controlAccentColor.withAlphaComponent(isActive ? 1 : 0.6).setFill()
+        CGRect(x: frame.minX, y: frame.minY, width: 3, height: frame.height).fill(using: .sourceOver)
     }
 
     private func drawBand(_ block: DiffBlock) {
@@ -546,7 +573,7 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
         if point.x < paneStart(side) + gutterWidth {
             guard let line = diffLayout.side(side).line(at: point.y + offset(side)),
                   buttonFrame(side, line: line).insetBy(dx: -3, dy: -3).contains(point) else { return }
-            model.startDraft(side: side, line: line + 1)
+            picked = (side, line, line)
             return
         }
         if event.modifierFlags.contains(.command) {
@@ -562,11 +589,31 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if let picked {
+            self.picked?.head = nearestLine(at: convert(event.locationInWindow, from: nil), on: picked.side)
+            scrollView?.documentView?.autoscroll(with: event)
+            needsDisplay = true
+            return
+        }
         guard let current = selection,
               let head = position(at: convert(event.locationInWindow, from: nil), on: current.side) else { return }
         selection?.head = head
         scrollView?.documentView?.autoscroll(with: event)
         needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let picked else { return }
+        self.picked = nil
+        needsDisplay = true
+        model.startDraft(side: picked.side, lines: min(picked.anchor, picked.head) + 1...max(picked.anchor, picked.head) + 1)
+        updateHover()
+    }
+
+    /// The line at a point, the one above it in the room for comments, and the first or the last one outside the text.
+    private func nearestLine(at point: CGPoint, on side: DiffSide) -> Int {
+        let layout = diffLayout.side(side), y = point.y + offset(side)
+        return layout.line(at: y) ?? max(layout.firstLine(below: y) - 1, 0)
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -717,11 +764,11 @@ final class DiffCanvas: NSView, NSMenuItemValidation {
         var wanted: [CardID: (side: DiffSide, line: Int, order: Int, view: AnyView)] = [:]
         for comment in comments where !drafts.contains(where: { $0.number == comment.number }) {
             wanted[.comment(comment.number)] = (
-                comment.side, comment.line - 1, comment.number, AnyView(CommentCard(model: model, comment: comment)))
+                comment.side, comment.lines.upperBound - 1, comment.number, AnyView(CommentCard(model: model, comment: comment)))
         }
-        for draft in drafts {
+        for (index, draft) in drafts.enumerated() {
             wanted[.draft(draft.id)] = (
-                draft.side, draft.line - 1, draft.number ?? .max, AnyView(DraftCard(model: model, draft: draft)))
+                draft.side, draft.lines.upperBound - 1, draft.number ?? .max - drafts.count + index, AnyView(DraftCard(model: model, draft: draft)))
         }
         for (id, card) in cards where wanted[id] == nil {
             card.view.removeFromSuperview()
