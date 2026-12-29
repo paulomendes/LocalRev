@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 nonisolated struct ChangedFile: Identifiable, Hashable, Sendable {
@@ -12,6 +13,9 @@ nonisolated struct ChangedFile: Identifiable, Hashable, Sendable {
     var status: Status
     var additions = 0
     var deletions = 0
+    /// Stands for the whole change to this file: it differs as soon as either side does. Committing or staging
+    /// the same text keeps it. Nil for unchanged files.
+    var fingerprint: String?
 
     var id: String { path }
     var name: String { (path as NSString).lastPathComponent }
@@ -76,8 +80,15 @@ nonisolated struct Git: Sendable {
 
     func changedFiles(since base: String) -> [ChangedFile] {
         var files: [ChangedFile] = []
-        var fields = fields("diff", "--name-status", "-z", "-M", base, "--")[...]
-        while let status = fields.popFirst(), let first = fields.popFirst() {
+        // The object that each path has in the base.
+        var oldObjects: [String: String] = [:]
+        var fields = fields("diff", "--raw", "--no-abbrev", "-z", "-M", base, "--")[...]
+        while let entry = fields.popFirst(), let first = fields.popFirst() {
+            // ":100644 100644 <old object> <new object> M"
+            let parts = entry.split(separator: " ")
+            guard parts.count == 5 else { break }
+            let status = parts[4]
+            if status.first != "A" { oldObjects[first] = String(parts[2]) }
             switch status.first {
             case "R", "C":
                 guard let new = fields.popFirst() else { break }
@@ -108,7 +119,41 @@ nonisolated struct Git: Sendable {
             let lines = workingText(path)?.count ?? 0
             files.append(ChangedFile(path: path, oldPath: path, status: .added, additions: lines))
         }
+        for index in files.indices {
+            files[index].fingerprint = fingerprint(of: files[index], oldObject: oldObjects[files[index].oldPath])
+        }
         return files.sorted { ($0.folder, $0.name) < ($1.folder, $1.name) }
+    }
+
+    private func fingerprint(of file: ChangedFile, oldObject: String?) -> String {
+        let parts = [file.oldPath, file.path, oldObject ?? "none", workingState(file.path)]
+        return Self.hash(Data(parts.joined(separator: "\0").utf8))
+    }
+
+    /// Changes whenever the file on disk does.
+    private func workingState(_ path: String) -> String {
+        let fullPath = root + "/" + path, manager = FileManager.default
+        guard let attributes = try? manager.attributesOfItem(atPath: fullPath) else { return "missing" }
+        switch attributes[.type] as? FileAttributeType {
+        case .typeSymbolicLink:
+            return "link " + ((try? manager.destinationOfSymbolicLink(atPath: fullPath)) ?? "")
+        case .typeDirectory:
+            // A submodule, or another repository inside this one.
+            return "repository " + (Git(root: fullPath).text("rev-parse", "HEAD") ?? "")
+        default:
+            break
+        }
+        let isExecutable = (attributes[.posixPermissions] as? Int ?? 0) & 0o100 != 0
+        let kind = isExecutable ? "executable" : "file"
+        let size = attributes[.size] as? Int ?? 0
+        if size <= Self.sizeLimit, let data = manager.contents(atPath: fullPath) { return "\(kind) \(Self.hash(data))" }
+        // Too large to read on every refresh.
+        let date = attributes[.modificationDate] as? Date ?? .distantPast
+        return "\(kind) \(size) \(date.timeIntervalSince1970)"
+    }
+
+    private static func hash(_ data: Data) -> String {
+        SHA256.hash(data: data).prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
     /// The lines of a file on disk. Nil when it is missing, binary or too large to review.

@@ -53,6 +53,9 @@ struct ReviewView: View {
                         if diff.file.oldPath != diff.file.path { Text("was \(diff.file.oldPath)").foregroundStyle(.secondary) }
                         Spacer()
                         Text(model.scope.title).foregroundStyle(.secondary)
+                        if diff.file.fingerprint != nil {
+                            ReviewedButton(model: model, file: diff.file, shortcut: " (⇧⌘R)").labelStyle(.titleAndIcon)
+                        }
                     }
                     .font(.callout)
                     .lineLimit(1)
@@ -131,8 +134,28 @@ private struct Sidebar: View {
             if model.search.isSearchingAll { SearchResultsList(model: model) } else { fileList }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !model.review.comments.isEmpty { CommentList(model: model) }
+            VStack(spacing: 0) {
+                if model.reviewedCount > 0 { reviewProgress }
+                if !model.review.comments.isEmpty { CommentList(model: model) }
+            }
         }
+    }
+
+    private var reviewProgress: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack {
+                Text("\(model.reviewedCount) of \(model.reviewableCount) reviewed")
+                    .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                Spacer()
+                Button("Clear All") { model.clearReviewed() }
+                    .buttonStyle(.link).font(.caption)
+                    .help("Mark every file as not reviewed")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        }
+        .background(.bar)
     }
 
     private var fileList: some View {
@@ -147,27 +170,61 @@ private struct Sidebar: View {
     }
 }
 
+/// An eye that is filled once the file is reviewed.
+private struct ReviewedButton: View {
+    var model: ReviewModel
+    var file: ChangedFile
+    var shortcut = ""
+
+    var body: some View {
+        let isReviewed = model.isReviewed(file)
+        Button(isReviewed ? "Reviewed" : "Mark as Reviewed", systemImage: isReviewed ? "eye.fill" : "eye") {
+            model.setReviewed(!isReviewed, file)
+        }
+        .buttonStyle(.borderless)
+        .help((isReviewed ? "Mark as not reviewed" : "Mark as reviewed") + shortcut)
+    }
+}
+
 private struct FileRow: View {
     var model: ReviewModel
     var file: ChangedFile
     var commentCount: Int
     @Environment(\.backgroundProminence) private var prominence
+    @State private var isHovered = false
 
     var body: some View {
+        let isReviewed = model.isReviewed(file)
         HStack(spacing: 6) {
             Text(file.status.rawValue)
                 .font(.callout.weight(.bold).monospaced())
                 .foregroundStyle(tint(color))
                 .frame(width: 14)
-            Text(file.name).lineLimit(1).truncationMode(.middle)
+            Text(file.name)
+                .strikethrough(isReviewed)
+                .foregroundStyle(isReviewed ? .secondary : .primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
             Spacer(minLength: 4)
             if commentCount > 0 {
                 Label("\(commentCount)", systemImage: "text.bubble").font(.caption).foregroundStyle(.secondary)
             }
             if file.additions > 0 { Text("+\(file.additions)").foregroundStyle(tint(.green)).font(.caption.monospacedDigit()) }
             if file.deletions > 0 { Text("−\(file.deletions)").foregroundStyle(tint(.red)).font(.caption.monospacedDigit()) }
+            if file.fingerprint != nil {
+                ReviewedButton(model: model, file: file)
+                    .labelStyle(.iconOnly)
+                    .font(.caption)
+                    // Always takes its place, so that the numbers do not move under the pointer.
+                    .opacity(isReviewed || isHovered ? 1 : 0)
+            }
         }
-        .opensInEditor(model, path: file.path)
+        .opensInEditor(model, path: file.path) {
+            if file.fingerprint != nil {
+                Button(isReviewed ? "Mark as Not Reviewed" : "Mark as Reviewed") { model.setReviewed(!isReviewed, file) }
+            }
+        }
+        .onHover { isHovered = $0 }
     }
 
     /// On the selected row, colors would not stand out from the accent color behind them.

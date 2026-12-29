@@ -224,6 +224,46 @@ struct HighlighterTests {
         }
     }
 
+    @Test func fingerprintsFollowTheChangeOfEachFile() throws {
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try shell("""
+        git init -q -b main
+        echo one > a.txt; echo one > b.txt; echo one > gone.txt
+        git add .; git commit -qm one; git checkout -qb feature
+        echo two > a.txt; echo two > b.txt; rm gone.txt; echo new > new.txt; ln -s a.txt link
+        """)
+        let git = Git(root: folder.path)
+        func fingerprints(_ scope: ReviewScope = .branch(base: "main")) -> [String: String] {
+            // A file that comes back after its deletion was committed is listed as deleted and as added.
+            Dictionary(git.changedFiles(since: git.baseCommit(for: scope)).map { ($0.path, $0.fingerprint ?? "") }) {
+                #expect($0 == $1)
+                return $1
+            }
+        }
+        let before = fingerprints()
+        #expect(before.keys.sorted() == ["a.txt", "b.txt", "gone.txt", "link", "new.txt"])
+        #expect(Set(before.values).count == 5 && !before.values.contains(""))
+
+        // The same text in a commit is nothing new to review.
+        try shell("git add .")
+        #expect(fingerprints() == before)
+        try shell("git commit -qm two; touch a.txt")
+        #expect(fingerprints() == before)
+
+        func changed(by script: String) throws -> [String] {
+            let old = fingerprints()
+            try shell(script)
+            return fingerprints().filter { old[$0.key] != $0.value }.keys.sorted()
+        }
+        // As long as before, so that only the text tells.
+        #expect(try changed(by: "echo TWO > a.txt") == ["a.txt"])
+        #expect(try changed(by: "chmod +x b.txt") == ["b.txt"])
+        #expect(try changed(by: "ln -sf b.txt link") == ["link"])
+        #expect(try changed(by: "echo back > gone.txt") == ["gone.txt"])
+        // Against another base, it is another change.
+        #expect(fingerprints(.uncommitted)["a.txt"] != fingerprints()["a.txt"])
+    }
+
     @Test func findsDefinitionsInTheWholeRepository() throws {
         defer { try? FileManager.default.removeItem(at: folder) }
         try shell("""

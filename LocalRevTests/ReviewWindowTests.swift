@@ -212,4 +212,52 @@ final class KeyWindow: NSWindow {
         try await Task.sleep(for: .milliseconds(600))
         #expect(model.files.contains { $0.path == "Outside.swift" })
     }
+
+    @Test func marksFilesAsReviewedUntilTheyChange() async throws {
+        let folder = URL.temporaryDirectory.appending(path: "LocalRevReviewed-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func write(_ text: String, _ name: String) throws {
+            try text.write(to: folder.appending(path: name), atomically: true, encoding: .utf8)
+        }
+        let process = Process()
+        process.executableURL = URL(filePath: "/usr/bin/git")
+        process.arguments = ["init", "-q", folder.path]
+        try process.run()
+        process.waitUntilExit()
+        try write("one\n", "a.txt")
+        try write("one\n", "b.txt")
+        let root = try #require(Git.root(of: folder.path))
+        defer { try? FileManager.default.removeItem(at: ReviewStore(root: root).directory) }
+        let model = ReviewModel(root: root)
+        model.start(byClaude: false)
+        defer { model.stop() }
+        func reviewed(_ model: ReviewModel) -> [String] { model.files.filter(model.isReviewed).map(\.path) }
+
+        await waitUntil { model.diff?.file.path == "a.txt" }
+        #expect(model.reviewableCount == 2)
+        model.toggleOpenFileReviewed()
+        model.setReviewed(true, try #require(model.files.last))
+        #expect(reviewed(model) == ["a.txt", "b.txt"])
+
+        // The marks outlive the window.
+        let reopened = ReviewModel(root: root)
+        reopened.refresh()
+        await waitUntil { !reopened.files.isEmpty }
+        #expect(reviewed(reopened) == ["a.txt", "b.txt"])
+
+        // A change takes the mark away, from that file only.
+        try write("two\n", "a.txt")
+        await waitUntil { reviewed(model) == ["b.txt"] && model.diff?.new.lines == ["two"] }
+        #expect(reviewed(model) == ["b.txt"])
+        #expect(model.reviewedCount == 1)
+
+        model.toggleOpenFileReviewed()
+        #expect(reviewed(model) == ["a.txt", "b.txt"])
+        model.toggleOpenFileReviewed()
+        #expect(reviewed(model) == ["b.txt"])
+        model.clearReviewed()
+        #expect(reviewed(model).isEmpty)
+        #expect(ReviewStore(root: root).loadReviewed().isEmpty)
+    }
 }

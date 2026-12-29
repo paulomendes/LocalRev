@@ -155,16 +155,20 @@ private struct FileNameLabel: View {
 
 extension View {
     /// Opens a file of the repository in the user's editor on ⌘-click and from a context menu.
-    func opensInEditor(_ model: ReviewModel, path: String, line: Int? = nil) -> some View {
-        modifier(OpensInEditor(model: model, path: path, line: line))
+    /// - Parameter menu: more items for that context menu.
+    func opensInEditor<Items: View>(
+        _ model: ReviewModel, path: String, line: Int? = nil, @ViewBuilder menu: () -> Items = { EmptyView() }
+    ) -> some View {
+        modifier(OpensInEditor(model: model, path: path, line: line, menu: menu()))
     }
 }
 
-private struct OpensInEditor: ViewModifier {
+private struct OpensInEditor<Items: View>: ViewModifier {
     @AppStorage(Preferences.editor) private var editor = Editor.automatic
     var model: ReviewModel
     var path: String
     var line: Int?
+    var menu: Items
 
     func body(content: Content) -> some View {
         content
@@ -172,6 +176,7 @@ private struct OpensInEditor: ViewModifier {
             .simultaneousGesture(TapGesture().modifiers(.command).onEnded { model.openInEditor(path, line: line) })
             .contextMenu {
                 Button(Editor.title(for: editor)) { model.openInEditor(path, line: line) }.disabled(!model.isOnDisk(path))
+                menu
             }
             .help("\(path)\n⌘-click: \(Editor.title(for: editor))")
     }
