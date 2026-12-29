@@ -104,6 +104,17 @@ nonisolated struct ReviewStore: Sendable {
         Self.write(review, directory.appending(path: "review.json"))
     }
 
+    // MARK: Reviewed files
+
+    /// Fingerprints of the changes that the user marked as reviewed.
+    func loadReviewed() -> Set<String> {
+        Self.read(Set<String>.self, directory.appending(path: "reviewed.json")) ?? []
+    }
+
+    func save(reviewed: Set<String>) {
+        Self.write(reviewed, directory.appending(path: "reviewed.json"))
+    }
+
     // MARK: Comments going to Claude Code
 
     func enqueue(_ batch: Batch) {

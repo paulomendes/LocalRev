@@ -51,6 +51,8 @@ final class ReviewModel {
     private(set) var connection = Connection.none
     /// Numbers of the comments that show only their title.
     private(set) var collapsedComments: Set<Int> = []
+    /// Fingerprints of the reviewed changes. A file that changes gets another one, and so loses its mark by itself.
+    private var reviewed: Set<String>
 
     var selectedPath: String? {
         didSet {
@@ -97,6 +99,7 @@ final class ReviewModel {
         git = Git(root: root)
         store = ReviewStore(root: root)
         review = store.loadReview()
+        reviewed = store.loadReviewed()
     }
 
     /// - Parameter byClaude: whether a Claude Code session asked for this window.
@@ -213,6 +216,41 @@ final class ReviewModel {
                 DispatchQueue.main.async(execute: target.reveal)
             }
         }
+    }
+
+    // MARK: Reviewed files
+
+    var reviewedCount: Int { files.count(where: isReviewed) }
+    var reviewableCount: Int { files.count { $0.fingerprint != nil } }
+
+    /// A file that was reviewed as added stays reviewed once git sees that it was moved, because all of its text was on screen.
+    func isReviewed(_ file: ChangedFile) -> Bool { !reviewed.isDisjoint(with: marks(of: file)) }
+
+    private func marks(of file: ChangedFile) -> [String] { [file.fingerprint, file.fingerprintAsAdded].compactMap(\.self) }
+
+    func setReviewed(_ isReviewed: Bool, _ file: ChangedFile) {
+        // Of the open file, the user has reviewed what is on screen, which can be older than what is on disk.
+        let file = diff.flatMap { $0.file.path == file.path ? $0.file : nil } ?? file
+        guard let fingerprint = file.fingerprint else { return }
+        if isReviewed { reviewed.insert(fingerprint) } else { reviewed.subtract(marks(of: file)) }
+        store.save(reviewed: reviewed)
+    }
+
+    func toggleOpenFileReviewed() {
+        guard let file = diff?.file, file.path == selectedPath, file.fingerprint != nil else { return NSSound.beep() }
+        setReviewed(!isReviewed(file), file)
+    }
+
+    /// Clears the marks of the files in the list.
+    func clearReviewed() {
+        reviewed.subtract(files.flatMap(marks))
+        store.save(reviewed: reviewed)
+    }
+
+    /// Clears the marks of every comparison, not only of the one on screen.
+    func clearReviewedInAllComparisons() {
+        reviewed = []
+        store.save(reviewed: reviewed)
     }
 
     // MARK: Comments

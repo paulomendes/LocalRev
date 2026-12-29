@@ -15,6 +15,7 @@ a line, and the comment goes straight to your open Claude Code session. Claude's
   Xcode settings.
 - Goes to the definition of a function, type or variable, also in files that did not change.
 - Finds text in the open file or in every changed file.
+- Marks files as reviewed, and takes the mark away when a file changes again.
 - Numbers every comment and sends its file and line along, so each answer lands in the right place.
 - Sends a comment right away, or banks it so you can send all of them together at the end.
 - Works without Claude Code too, as a plain diff viewer.
@@ -55,6 +56,11 @@ To update, run `git pull`, then repeat steps 2 and 3.
    sends everything you banked.
 4. Claude answers under each comment, by its number. Press **Reply** to continue the conversation.
 
+Press the eye next to a file, in the list or above the code, once you have reviewed it. Its name is then dimmed and struck
+through. When the file changes again, the mark goes away, so you always see what is left to review. Committing the same text
+keeps it. Press the eye again to take the mark back, or **Clear All** below the file list to clear the marks of the
+comparison on screen. **Review > Clear Reviewed Marks of All Comparisons** clears the others too.
+
 Comments go to the session that ran `/local-rev`. When Claude is busy, they wait until it finishes. Closing the window
 ends the review.
 
@@ -76,6 +82,7 @@ you run `/local-rev` in that repository.
 | ⌘+ / ⌘- / ⌘0 | Larger, smaller or original font size |
 | ⌃⌘↓ / ⌃⌘↑ | Next or previous change |
 | ⌥⌘↓ / ⌥⌘↑ | Next or previous file |
+| ⇧⌘R | Mark the open file as reviewed, or not reviewed |
 | ⌘R | Refresh |
 | ⌘O | Open a repository |
 
