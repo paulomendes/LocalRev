@@ -51,7 +51,12 @@ struct ReviewView: View {
                     Spacer()
                     Text(model.scope.title).foregroundStyle(.secondary)
                     if diff.file.fingerprint != nil {
-                        ReviewedButton(model: model, file: diff.file, shortcut: " (⇧⌘R)").labelStyle(.titleAndIcon)
+                        ViewedCheckbox(model: model, file: diff.file, shortcut: " (⇧⌘R)")
+                            .foregroundStyle(model.isReviewed(diff.file) ? AnyShapeStyle(.blue) : AnyShapeStyle(.primary))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+                            .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary) }
                     }
                 }
                 .font(.callout)
@@ -145,12 +150,12 @@ private struct Sidebar: View {
         VStack(spacing: 0) {
             Divider()
             HStack {
-                Text("\(model.reviewedCount) of \(model.reviewableCount) reviewed")
+                Text("\(model.reviewedCount) of \(model.reviewableCount) viewed")
                     .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                 Spacer()
                 Button("Clear All") { model.clearReviewed() }
                     .buttonStyle(.link).font(.caption)
-                    .help("Mark every file of this comparison as not reviewed")
+                    .help("Mark every file of this comparison as not viewed")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -170,19 +175,18 @@ private struct Sidebar: View {
     }
 }
 
-/// An eye that is filled once the file is reviewed.
-private struct ReviewedButton: View {
+/// Like the one on GitHub. A file that changes loses its check mark.
+private struct ViewedCheckbox: View {
     var model: ReviewModel
     var file: ChangedFile
     var shortcut = ""
 
     var body: some View {
-        let isReviewed = model.isReviewed(file)
-        Button(isReviewed ? "Reviewed" : "Mark as Reviewed", systemImage: isReviewed ? "eye.fill" : "eye") {
-            model.setReviewed(!isReviewed, file)
-        }
-        .buttonStyle(.borderless)
-        .help((isReviewed ? "Mark as not reviewed" : "Mark as reviewed") + shortcut)
+        let isViewed = model.isReviewed(file)
+        Toggle("Viewed", isOn: Binding { model.isReviewed(file) } set: { model.setReviewed($0, file) })
+            .toggleStyle(.checkbox)
+            .tint(.blue)
+            .help((isViewed ? "Mark as not viewed" : "Mark as viewed") + shortcut)
     }
 }
 
@@ -191,7 +195,6 @@ private struct FileRow: View {
     var file: ChangedFile
     var commentCount: Int
     @Environment(\.backgroundProminence) private var prominence
-    @State private var isHovered = false
 
     var body: some View {
         let isReviewed = model.isReviewed(file)
@@ -212,19 +215,14 @@ private struct FileRow: View {
             if file.additions > 0 { Text("+\(file.additions)").foregroundStyle(tint(.green)).font(.caption.monospacedDigit()) }
             if file.deletions > 0 { Text("−\(file.deletions)").foregroundStyle(tint(.red)).font(.caption.monospacedDigit()) }
             if file.fingerprint != nil {
-                ReviewedButton(model: model, file: file)
-                    .labelStyle(.iconOnly)
-                    .font(.caption)
-                    // Always takes its place, so that the numbers do not move under the pointer.
-                    .opacity(isReviewed || isHovered ? 1 : 0)
+                ViewedCheckbox(model: model, file: file).labelsHidden().controlSize(.small)
             }
         }
         .opensInEditor(model, path: file.path) {
             if file.fingerprint != nil {
-                Button(isReviewed ? "Mark as Not Reviewed" : "Mark as Reviewed") { model.setReviewed(!isReviewed, file) }
+                Button(isReviewed ? "Mark as Not Viewed" : "Mark as Viewed") { model.setReviewed(!isReviewed, file) }
             }
         }
-        .onHover { isHovered = $0 }
     }
 
     /// On the selected row, colors would not stand out from the accent color behind them.
