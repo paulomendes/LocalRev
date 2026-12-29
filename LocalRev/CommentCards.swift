@@ -42,7 +42,8 @@ struct DraftCard: View {
 struct CommentCard: View {
     var model: ReviewModel
     var comment: ReviewComment
-    @State private var followUp: String?
+    /// Only the button puts the cursor in the reply, not coming back to it from another tab.
+    @State private var focusesReply = false
     @FocusState private var isFocused: Bool
 
     var body: some View {
@@ -77,19 +78,20 @@ struct CommentCard: View {
         .cardStyle()
     }
 
+    private var followUp: String? { model.replies[comment.number] }
     private var isCollapsed: Bool { model.collapsedComments.contains(comment.number) }
 
     @ViewBuilder private var conversation: some View {
         ConversationView(thread: comment.thread)
 
         if let text = followUp {
-            GrowingEditor(text: Binding { text } set: { followUp = $0 }, prompt: "Reply to Claude",
+            GrowingEditor(text: Binding { text } set: { model.replies[comment.number] = $0 }, prompt: "Reply to Claude",
                           onBank: bankFollowUp, onSend: sendFollowUp)
                 .focused($isFocused)
-                .onAppear { isFocused = true }
+                .onAppear { if focusesReply { isFocused = true } }
             HStack {
                 Spacer()
-                Button("Cancel") { followUp = nil }.keyboardShortcut(.cancelAction)
+                Button("Cancel") { model.replies[comment.number] = nil }.keyboardShortcut(.cancelAction)
                 Button("Bank It", action: bankFollowUp)
                     .help("Keep this reply and send it later with the others (⌘↩)")
                     .disabled(isFollowUpEmpty)
@@ -100,7 +102,10 @@ struct CommentCard: View {
                     .help(model.connection == .none ? model.connection.explanation : "Send only this reply now (⇧⌘↩)")
             }
         } else if comment.status == .answered {
-            Button("Reply") { followUp = "" }
+            Button("Reply") {
+                focusesReply = true
+                model.replies[comment.number] = ""
+            }
         }
     }
 
@@ -110,13 +115,13 @@ struct CommentCard: View {
     private func bankFollowUp() {
         guard let text = followUp, !isFollowUpEmpty else { return }
         model.bankFollowUp(comment.number, text: text)
-        followUp = nil
+        model.replies[comment.number] = nil
     }
 
     private func sendFollowUp() {
         guard let text = followUp, canSendFollowUp else { return NSSound.beep() }
         model.followUp(comment.number, text: text)
-        followUp = nil
+        model.replies[comment.number] = nil
     }
 }
 

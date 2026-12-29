@@ -80,6 +80,7 @@ nonisolated struct Git: Sendable {
         return commit ?? Self.emptyTree
     }
 
+    /// Every changed file, each path once.
     func changedFiles(since base: String) -> [ChangedFile] {
         var files: [ChangedFile] = []
         // The object that each path has in the base.
@@ -118,8 +119,17 @@ nonisolated struct Git: Sendable {
         }
 
         for path in self.fields("ls-files", "--others", "--exclude-standard", "-z") {
-            let lines = workingText(path)?.count ?? 0
-            files.append(ChangedFile(path: path, oldPath: path, status: .added, additions: lines))
+            guard oldObjects[path] != nil else {
+                files.append(ChangedFile(path: path, oldPath: path, status: .added, additions: workingText(path)?.count ?? 0))
+                continue
+            }
+            // The base has this file too. Git calls it deleted, or moved, because it is gone from the index.
+            var file = ChangedFile(path: path, oldPath: path, status: .modified)
+            let changes = self.changes(in: file, since: base)
+            file.additions = changes.reduce(0) { $0 + $1.new.count }
+            file.deletions = changes.reduce(0) { $0 + $1.old.count }
+            files.removeAll { $0.path == path }
+            files.append(file)
         }
         for index in files.indices {
             let file = files[index], state = workingState(file.path)
@@ -176,9 +186,10 @@ nonisolated struct Git: Sendable {
         Self.run(["show", "\(commit):\(path)"], in: root).flatMap(Self.lines)
     }
 
+    /// Compares with the file on disk, whether or not it is in the index.
     func changes(in file: ChangedFile, since base: String) -> [DiffBlock.Change] {
         guard let data = Self.run(
-            ["diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "-M", base, "--", file.oldPath, file.path], in: root)
+            ["diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "\(base):\(file.oldPath)", "--", file.path], in: root)
         else { return [] }
         return DiffBlock.parseHunks(String(decoding: data, as: UTF8.self))
     }
