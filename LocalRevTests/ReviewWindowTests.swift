@@ -258,6 +258,58 @@ final class KeyWindow: NSWindow {
         #expect(reviewed(model) == ["b.txt"])
         model.clearReviewed()
         #expect(reviewed(model).isEmpty)
+        // What is left is the mark of the text that a.txt had before.
+        #expect(ReviewStore(root: root).loadReviewed().count == 1)
+        model.clearReviewedInAllComparisons()
         #expect(ReviewStore(root: root).loadReviewed().isEmpty)
+    }
+
+    @Test func keepsMarksOfMovedFilesAndOfOtherComparisons() async throws {
+        let folder = URL.temporaryDirectory.appending(path: "LocalRevMoved-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func shell(_ script: String) throws {
+            let process = Process()
+            process.executableURL = URL(filePath: "/bin/sh")
+            process.arguments = ["-ec", "cd '\(folder.path)'; " + script]
+            try process.run()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+        }
+        let commit = "git add -A; git -c user.name=t -c user.email=t@example.com commit -qm x"
+        try shell("git init -q -b main; printf '1\\n2\\n3\\n' > old.txt; echo a > a.txt; \(commit); echo b > a.txt; \(commit)")
+        try shell("mv old.txt new.txt; echo c > a.txt")
+        let root = try #require(Git.root(of: folder.path))
+        defer { try? FileManager.default.removeItem(at: ReviewStore(root: root).directory) }
+        let model = ReviewModel(root: root)
+        func file(_ path: String) -> ChangedFile? { model.files.first { $0.path == path } }
+        func isReviewed(_ path: String) -> Bool { file(path).map(model.isReviewed) ?? false }
+        func select(_ scope: ReviewScope, until condition: () -> Bool) async {
+            model.select(scope)
+            await waitUntil { model.scope == scope && condition() }
+        }
+
+        await select(.uncommitted) { file("new.txt")?.status == .added }
+        model.setReviewed(true, try #require(file("new.txt")))
+        try shell("git add -A")
+        await select(.uncommitted) { file("new.txt")?.status == .renamed }
+        #expect(file("new.txt")?.status == .renamed)
+        #expect(isReviewed("new.txt"))
+        // The mark from before can be taken back.
+        model.setReviewed(false, try #require(file("new.txt")))
+        #expect(!isReviewed("new.txt"))
+
+        // Clearing one comparison leaves the other alone.
+        model.setReviewed(true, try #require(file("a.txt")))
+        let uncommitted = file("a.txt")?.fingerprint
+        await select(.lastCommit) { file("a.txt")?.fingerprint != uncommitted }
+        #expect(!isReviewed("a.txt"))
+        model.setReviewed(true, try #require(file("a.txt")))
+        model.clearReviewed()
+        #expect(model.reviewedCount == 0)
+        await select(.uncommitted) { file("a.txt")?.fingerprint == uncommitted }
+        #expect(isReviewed("a.txt"))
+        model.clearReviewedInAllComparisons()
+        #expect(!isReviewed("a.txt"))
     }
 }

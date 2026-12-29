@@ -31,39 +31,39 @@ struct ReviewView: View {
 
     @ViewBuilder private var detail: some View {
         if let diff = model.diff {
-            if let notice = diff.notice {
-                ContentUnavailableView(diff.file.name, systemImage: "doc", description: Text(notice))
-            } else {
-                VStack(spacing: 0) {
-                    HStack {
-                        if model.canGoBack || model.canGoForward {
-                            Group {
-                                Button("Go Back", systemImage: "chevron.left") { model.goBack() }
-                                    .disabled(!model.canGoBack)
-                                    .help("Back to where you were (⌃⌘←)")
-                                Button("Go Forward", systemImage: "chevron.right") { model.goForward() }
-                                    .disabled(!model.canGoForward)
-                                    .help("Forward (⌃⌘→)")
-                            }
-                            .labelStyle(.iconOnly)
-                            .buttonStyle(.borderless)
+            VStack(spacing: 0) {
+                HStack {
+                    if model.canGoBack || model.canGoForward {
+                        Group {
+                            Button("Go Back", systemImage: "chevron.left") { model.goBack() }
+                                .disabled(!model.canGoBack)
+                                .help("Back to where you were (⌃⌘←)")
+                            Button("Go Forward", systemImage: "chevron.right") { model.goForward() }
+                                .disabled(!model.canGoForward)
+                                .help("Forward (⌃⌘→)")
                         }
-                        Text(diff.file.path)
-                            .opensInEditor(model, path: diff.file.path)
-                        if diff.file.oldPath != diff.file.path { Text("was \(diff.file.oldPath)").foregroundStyle(.secondary) }
-                        Spacer()
-                        Text(model.scope.title).foregroundStyle(.secondary)
-                        if diff.file.fingerprint != nil {
-                            ReviewedButton(model: model, file: diff.file, shortcut: " (⇧⌘R)").labelStyle(.titleAndIcon)
-                        }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
                     }
-                    .font(.callout)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .padding(.horizontal, 12)
-                    .frame(height: 28)
-                    .background(.bar)
-                    Divider()
+                    Text(diff.file.path)
+                        .opensInEditor(model, path: diff.file.path)
+                    if diff.file.oldPath != diff.file.path { Text("was \(diff.file.oldPath)").foregroundStyle(.secondary) }
+                    Spacer()
+                    Text(model.scope.title).foregroundStyle(.secondary)
+                    if diff.file.fingerprint != nil {
+                        ReviewedButton(model: model, file: diff.file, shortcut: " (⇧⌘R)").labelStyle(.titleAndIcon)
+                    }
+                }
+                .font(.callout)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.horizontal, 12)
+                .frame(height: 28)
+                .background(.bar)
+                Divider()
+                if let notice = diff.notice {
+                    ContentUnavailableView(diff.file.name, systemImage: "doc", description: Text(notice))
+                } else {
                     if model.search.isFindingInFile {
                         FindBar(search: model.search)
                         Divider()
@@ -150,7 +150,7 @@ private struct Sidebar: View {
                 Spacer()
                 Button("Clear All") { model.clearReviewed() }
                     .buttonStyle(.link).font(.caption)
-                    .help("Mark every file as not reviewed")
+                    .help("Mark every file of this comparison as not reviewed")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)

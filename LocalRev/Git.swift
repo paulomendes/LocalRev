@@ -16,6 +16,8 @@ nonisolated struct ChangedFile: Identifiable, Hashable, Sendable {
     /// Stands for the whole change to this file: it differs as soon as either side does. Committing or staging
     /// the same text keeps it. Nil for unchanged files.
     var fingerprint: String?
+    /// The fingerprint that a renamed file had while git listed it as added, which it does until the new path is staged.
+    var fingerprintAsAdded: String?
 
     var id: String { path }
     var name: String { (path as NSString).lastPathComponent }
@@ -120,14 +122,19 @@ nonisolated struct Git: Sendable {
             files.append(ChangedFile(path: path, oldPath: path, status: .added, additions: lines))
         }
         for index in files.indices {
-            files[index].fingerprint = fingerprint(of: files[index], oldObject: oldObjects[files[index].oldPath])
+            let file = files[index], state = workingState(file.path)
+            files[index].fingerprint = Self.fingerprint(
+                path: file.path, oldPath: file.oldPath, oldObject: oldObjects[file.oldPath], workingState: state)
+            if file.status == .renamed {
+                files[index].fingerprintAsAdded = Self.fingerprint(
+                    path: file.path, oldPath: file.path, oldObject: nil, workingState: state)
+            }
         }
         return files.sorted { ($0.folder, $0.name) < ($1.folder, $1.name) }
     }
 
-    private func fingerprint(of file: ChangedFile, oldObject: String?) -> String {
-        let parts = [file.oldPath, file.path, oldObject ?? "none", workingState(file.path)]
-        return Self.hash(Data(parts.joined(separator: "\0").utf8))
+    private static func fingerprint(path: String, oldPath: String, oldObject: String?, workingState: String) -> String {
+        hash(Data([oldPath, path, oldObject ?? "none", workingState].joined(separator: "\0").utf8))
     }
 
     /// Changes whenever the file on disk does.

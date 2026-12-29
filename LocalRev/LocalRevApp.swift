@@ -55,7 +55,7 @@ struct LocalRevApp: App {
                     Divider()
                     Button("Mark File as Reviewed or Not Reviewed") { delegate.activeModel?.toggleOpenFileReviewed() }
                         .keyboardShortcut("r", modifiers: [.command, .shift])
-                    Button("Clear All Reviewed Marks") { delegate.activeModel?.clearReviewed() }
+                    Button("Clear Reviewed Marks of All Comparisons") { delegate.activeModel?.clearReviewedInAllComparisons() }
                     Divider()
                     Button("Go Back") { delegate.activeModel?.goBack() }
                         .keyboardShortcut(.leftArrow, modifiers: [.control, .command])

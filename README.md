@@ -58,7 +58,8 @@ To update, run `git pull`, then repeat steps 2 and 3.
 
 Press the eye next to a file, in the list or above the code, once you have reviewed it. Its name is then dimmed and struck
 through. When the file changes again, the mark goes away, so you always see what is left to review. Committing the same text
-keeps it. Press the eye again to take the mark back, or **Clear All** below the file list to start over.
+keeps it. Press the eye again to take the mark back, or **Clear All** below the file list to clear the marks of the
+comparison on screen. **Review > Clear Reviewed Marks of All Comparisons** clears the others too.
 
 Comments go to the session that ran `/local-rev`. When Claude is busy, they wait until it finishes. Closing the window
 ends the review.
